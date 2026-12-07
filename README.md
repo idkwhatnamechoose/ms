@@ -31,7 +31,7 @@ qemu-system-i386 -m 16M \
 
 ## Сборка на GitHub
 
-GitHub Actions автоматически устанавливает GNU binutils, `make` и Python 3, собирает образ и прикладывает `myscreen-os-<commit SHA>` к запуску workflow как artifact. Сборка запускается при push, pull request в `main` или вручную через `workflow_dispatch`. Скачай образ в разделе **Actions → нужный запуск → Artifacts**.
+GitHub Actions автоматически устанавливает GNU binutils, `make`, Python 3 и QEMU, собирает образ, проверяет его и запускает короткую boot-проверку в QEMU. Готовый образ прикладывается к запуску workflow как artifact `myscreen-os-<commit SHA>`. Сборка запускается при push, pull request в `main` или вручную через `workflow_dispatch`. Скачай образ в разделе **Actions → нужный запуск → Artifacts**.
 
 ## Структура
 
