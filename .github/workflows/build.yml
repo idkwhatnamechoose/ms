@@ -1,0 +1,54 @@
+name: Build MYSCREEN OS
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build floppy image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends binutils make python3
+
+      - name: Build MYSCREEN
+        run: make clean all
+
+      - name: Validate image
+        run: |
+          test "$(wc -c < build/myscreen.img)" -eq 1474560
+          python3 - <<'PY'
+          from pathlib import Path
+
+          image = Path("build/myscreen.img").read_bytes()
+          boot = Path("build/boot.bin").read_bytes()
+          kernel = Path("build/kernel.bin").read_bytes()
+          assert len(boot) == 512
+          assert boot[510:512] == b"\x55\xaa"
+          assert len(kernel) <= 64 * 512
+          assert image[:512] == boot
+          assert image[512:512 + len(kernel)] == kernel
+          print("Floppy image layout and boot signature are valid.")
+          PY
+
+      - name: Upload bootable floppy image
+        uses: actions/upload-artifact@v4
+        with:
+          name: myscreen-os-${{ github.sha }}
+          path: build/myscreen.img
+          if-no-files-found: error
+          retention-days: 30
