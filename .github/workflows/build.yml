@@ -76,7 +76,8 @@ jobs:
           "$RUNNER_TEMP/myscreen-test-venv/bin/pip" install --disable-pip-version-check -r requirements-test.txt
 
       - name: Exercise FAT12 directory and path commands
-        run: "$RUNNER_TEMP/myscreen-test-venv/bin/python" tests/test_fs_emulator.py
+        run: |
+          "$RUNNER_TEMP/myscreen-test-venv/bin/python" tests/test_fs_emulator.py
 
       - name: Boot image in QEMU
         run: |
