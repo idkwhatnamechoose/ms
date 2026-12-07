@@ -21,7 +21,7 @@ $(BUILD)/boot.elf: $(BUILD)/boot.o boot/boot.ld
 $(BUILD)/boot.bin: $(BUILD)/boot.elf
 	$(OBJCOPY) -O binary $< $@
 
-$(BUILD)/kernel.o: kernel/kernel.S | $(BUILD)
+$(BUILD)/kernel.o: kernel/kernel.S kernel/fs.inc kernel/version.inc | $(BUILD)
 	$(AS) --32 -o $@ $<
 
 $(BUILD)/kernel.elf: $(BUILD)/kernel.o kernel/kernel.ld

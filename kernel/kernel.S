@@ -1,5 +1,6 @@
 .intel_syntax noprefix
 .code16
+.include "kernel/version.inc"
 .section .text
 .global _start
 
@@ -10,6 +11,7 @@ _start:
     mov es, ax
     mov ss, ax
     mov sp, 0x7000
+    mov byte ptr [disk_drive], dl
     cld
     sti
 
@@ -17,6 +19,7 @@ _start:
     mov ax, 0x0003
     int 0x10
     mov byte ptr [text_color], 0x07
+    call fs_init
     call clear_screen
     call draw_welcome
 
@@ -56,7 +59,18 @@ draw_welcome:
     call puts
     mov si, OFFSET FLAT:welcome_line2
     call puts
+    cmp byte ptr [fs_ready], 1
+    jne welcome_fs_unavailable
+    mov si, OFFSET FLAT:welcome_fs_ready
+    call puts
+    jmp welcome_fs_status_done
+welcome_fs_unavailable:
+    mov si, OFFSET FLAT:welcome_fs_unavailable_message
+    call puts
+welcome_fs_status_done:
     mov si, OFFSET FLAT:welcome_line3
+    call puts
+    mov si, OFFSET FLAT:welcome_line4
     call puts
     mov si, OFFSET FLAT:welcome_blank
     call puts
@@ -486,6 +500,62 @@ dispatch:
     jnz handle_halt
 
     mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_dir
+    call string_equals
+    test al, al
+    jnz handle_dir
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_ls
+    call string_equals
+    test al, al
+    jnz handle_dir
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_type
+    call string_equals
+    test al, al
+    jnz handle_file_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_type
+    call starts_with
+    test al, al
+    jnz handle_type
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_cat
+    call string_equals
+    test al, al
+    jnz handle_file_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_cat
+    call starts_with
+    test al, al
+    jnz handle_cat
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_write
+    call string_equals
+    test al, al
+    jnz handle_file_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_write
+    call starts_with
+    test al, al
+    jnz handle_write
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_del
+    call string_equals
+    test al, al
+    jnz handle_file_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_del
+    call starts_with
+    test al, al
+    jnz handle_delete
+
+    mov si, OFFSET FLAT:input_buf
     mov di, OFFSET FLAT:kw_echo
     call string_equals
     test al, al
@@ -530,6 +600,14 @@ handle_help:
     call puts
     mov si, OFFSET FLAT:help_line7
     call puts
+    mov si, OFFSET FLAT:help_line8
+    call puts
+    mov si, OFFSET FLAT:help_line9
+    call puts
+    mov si, OFFSET FLAT:help_line10
+    call puts
+    mov si, OFFSET FLAT:help_line11
+    call puts
     ret
 
 handle_about:
@@ -542,18 +620,72 @@ handle_about:
     ret
 
 handle_ver:
-    mov si, OFFSET FLAT:version_message
+    mov si, OFFSET FLAT:version_prefix
+    call puts
+    call print_version
+    mov si, OFFSET FLAT:version_suffix
     call puts
     ret
 
+print_version:
+    mov al, MYSCREEN_VERSION_MAJOR
+    call print_u8
+    mov al, '.'
+    call putc
+    mov al, MYSCREEN_VERSION_MINOR
+    call print_u8
+    mov al, '.'
+    call putc
+    mov al, MYSCREEN_VERSION_PATCH
+    call print_u8
+    ret
+
+# Print the unsigned byte in AL as decimal without leading zeroes.
+print_u8:
+    push ax
+    push bx
+    push cx
+    push dx
+    xor ah, ah
+    xor cx, cx
+    mov bx, 10
+print_u8_divide:
+    xor dx, dx
+    div bx
+    push dx
+    inc cx
+    test ax, ax
+    jnz print_u8_divide
+print_u8_emit:
+    pop dx
+    mov al, dl
+    add al, '0'
+    call putc
+    loop print_u8_emit
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
 handle_info:
-    mov si, OFFSET FLAT:info_line1
+    mov si, OFFSET FLAT:info_prefix
     call puts
+    call print_version
+    call print_newline
     mov si, OFFSET FLAT:info_line2
     call puts
     mov si, OFFSET FLAT:info_line3
     call puts
     mov si, OFFSET FLAT:info_line4
+    call puts
+    cmp byte ptr [fs_ready], 1
+    jne info_fs_unavailable
+    mov si, OFFSET FLAT:info_fs_ready
+    call puts
+    ret
+info_fs_unavailable:
+    mov si, OFFSET FLAT:info_fs_unavailable_message
     call puts
     ret
 
@@ -708,6 +840,8 @@ halt_loop:
     hlt
     jmp halt_loop
 
+.include "kernel/fs.inc"
+
 .section .rodata
 prompt:
     .asciz "myscreen> "
@@ -724,6 +858,12 @@ welcome_line1:
 welcome_line2:
     .asciz "  VGA text console (80x25) | BIOS keyboard and clock.\r\n"
 welcome_line3:
+    .asciz "  FAT12 floppy A: DIR, TYPE, WRITE, DEL for file operations.\r\n"
+welcome_fs_ready:
+    .asciz "  FAT12 volume mounted: A: (read/write).\r\n"
+welcome_fs_unavailable_message:
+    .asciz "  FAT12 volume unavailable; file commands disabled.\r\n"
+welcome_line4:
     .asciz "  Type HELP for commands, or ABOUT for project details.\r\n"
 welcome_blank:
     .asciz "\r\n"
@@ -737,8 +877,18 @@ kw_clear:  .asciz "CLEAR"
 kw_cls:    .asciz "CLS"
 kw_reboot: .asciz "REBOOT"
 kw_halt:   .asciz "HALT"
+kw_dir:    .asciz "DIR"
+kw_ls:     .asciz "LS"
+kw_type:   .asciz "TYPE"
+kw_cat:    .asciz "CAT"
+kw_write:  .asciz "WRITE"
+kw_del:    .asciz "DEL"
 kw_echo:   .asciz "ECHO"
 kw_color:  .asciz "COLOR"
+prefix_type:  .asciz "TYPE "
+prefix_cat:   .asciz "CAT "
+prefix_write: .asciz "WRITE "
+prefix_del:   .asciz "DEL "
 prefix_echo:  .asciz "ECHO "
 prefix_color: .asciz "COLOR "
 kw_cyan:   .asciz "CYAN"
@@ -762,23 +912,63 @@ help_line5:
 help_line6:
     .asciz "  CLEAR / CLS       Clear the display.\r\n"
 help_line7:
+    .asciz "  DIR / LS          List files on floppy A:.\r\n"
+help_line8:
+    .asciz "  TYPE / CAT NAME   Print a text file from A:.\r\n"
+help_line9:
+    .asciz "  WRITE NAME TEXT   Save or replace a text file on A:.\r\n"
+help_line10:
+    .asciz "  DEL NAME          Delete a file from A:. Names use 8.3 format.\r\n"
+help_line11:
     .asciz "  REBOOT / HALT     Restart or stop the machine.\r\n"
 about_line1:
     .asciz "MYSCREEN is a small, bootable x86 operating system written in assembly.\r\n"
 about_line2:
     .asciz "It boots through the PC BIOS and runs its kernel in 16-bit real mode.\r\n"
 about_line3:
-    .asciz "This early version provides a VGA console and an interactive command shell.\r\n"
-version_message:
-    .asciz "MYSCREEN OS version 0.1.0 (16-bit real-mode kernel)\r\n"
-info_line1:
-    .asciz "System: MYSCREEN OS 0.1.0\r\n"
+    .asciz "FAT12 floppy A: supports 8.3 text files with persistent disk writes.\r\n"
+version_prefix:
+    .asciz "MYSCREEN OS version "
+version_suffix:
+    .asciz " (FAT12, 16-bit real-mode kernel)\r\n"
+info_prefix:
+    .asciz "System: MYSCREEN OS "
 info_line2:
     .asciz "CPU mode: 16-bit x86 real mode (BIOS services).\r\n"
 info_line3:
     .asciz "Display: VGA color text, 80 columns x 25 rows.\r\n"
 info_line4:
     .asciz "Input: BIOS keyboard; clock: BIOS real-time clock.\r\n"
+info_fs_ready:
+    .asciz "Filesystem: FAT12 floppy A: read/write enabled.\r\n"
+info_fs_unavailable_message:
+    .asciz "Filesystem: FAT12 floppy A: unavailable.\r\n"
+dir_heading:
+    .asciz "Files on A:\r\n"
+dir_empty:
+    .asciz "  (empty)\r\n"
+file_usage:
+    .asciz "Usage: DIR | TYPE/CAT NAME.EXT | WRITE NAME.EXT TEXT | DEL NAME.EXT\r\n"
+fs_unavailable_message:
+    .asciz "FAT12 filesystem unavailable on drive A.\r\n"
+bad_filename_message:
+    .asciz "Use a valid 8.3 name, for example NOTE.TXT.\r\n"
+file_not_found_message:
+    .asciz "File not found on A:.\r\n"
+file_disk_error_message:
+    .asciz "Disk A read/write failed.\r\n"
+directory_full_message:
+    .asciz "Root directory on A: is full.\r\n"
+disk_full_message:
+    .asciz "No free clusters on disk A:.\r\n"
+file_too_long_message:
+    .asciz "Text is too long for one WRITE command.\r\n"
+file_corrupt_message:
+    .asciz "The FAT12 file chain is invalid.\r\n"
+file_saved_prefix:
+    .asciz "Saved on A: "
+file_deleted_prefix:
+    .asciz "Deleted from A: "
 time_label:
     .asciz "BIOS clock: "
 time_error:
@@ -802,3 +992,42 @@ input_len:     .byte 0
 input_buf:     .space 128, 0
 input_raw_buf: .space 128, 0
 time_buf:      .space 9, 0
+
+disk_drive: .byte 0
+fs_ready: .byte 0
+io_function: .byte 0
+io_retries: .byte 0
+filename_valid: .byte 0
+filename_base_len: .byte 0
+filename_ext_len: .byte 0
+filename_dot_seen: .byte 0
+directory_count: .byte 0
+file_found: .byte 0
+file_command_length: .byte 0
+
+io_lba: .word 0
+fs_lba: .word 0
+fs_sector_count: .word 0
+scan_cluster: .word 0
+clusters_to_scan: .word 0
+file_cluster: .word 0
+old_file_cluster: .word 0
+chain_cluster: .word 0
+chain_next: .word 0
+chain_steps: .word 0
+file_entry_ptr: .word 0
+free_entry_ptr: .word 0
+dir_entry_ptr: .word 0
+file_content_ptr: .word 0
+file_size: .word 0
+file_remaining_low: .word 0
+file_remaining_high: .word 0
+file_sector_bytes: .word 0
+file_chain_steps: .word 0
+name_source: .word 0
+
+filename_buf: .space 11, 0
+display_name: .space 13, 0
+io_buffer: .space 512, 0
+fat_buffer: .space 4608, 0
+root_buffer: .space 7168, 0

@@ -42,7 +42,16 @@ jobs:
           assert len(kernel) <= 64 * 512
           assert image[:512] == boot
           assert image[512:512 + len(kernel)] == kernel
-          print("Floppy image layout and boot signature are valid.")
+          assert int.from_bytes(boot[14:16], "little") == 65
+          assert int.from_bytes(boot[22:24], "little") == 9
+          fat1 = 65 * 512
+          fat2 = 74 * 512
+          root = 83 * 512
+          assert image[fat1:fat1 + 3] == b"\xF0\xFF\xFF"
+          assert image[fat2:fat2 + 3] == b"\xF0\xFF\xFF"
+          assert image[fat1:fat1 + 9 * 512] == image[fat2:fat2 + 9 * 512]
+          assert not any(image[root:97 * 512])
+          print("FAT12 floppy layout, empty root directory, and boot signature are valid.")
           PY
 
       - name: Boot image in QEMU

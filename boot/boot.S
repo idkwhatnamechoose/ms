@@ -3,12 +3,28 @@
 .section .text
 .global _start
 
-# BIOS loads this sector at physical address 0x7c00. Normalize CS first,
-# because some BIOSes enter as 0000:7c00 and others as 07c0:0000.
+# Standard FAT12 BPB at offsets 3..61. Keep the first jump exactly three bytes.
 _start:
-    .byte 0xEA
-    .word boot_start
-    .word 0x0000
+    .byte 0xEB, 0x3C, 0x90
+    .ascii "MYSCREEN"
+    .word 512                 # bytes per sector
+    .byte 1                   # sectors per cluster
+    .word 65                  # reserved sectors: boot + 64 kernel sectors
+    .byte 2                   # FAT copies
+    .word 224                  # root directory entries
+    .word 2880                 # total sectors on a 1.44 MB floppy
+    .byte 0xF0                 # media descriptor
+    .word 9                    # sectors per FAT
+    .word 18                   # sectors per track
+    .word 2                    # heads
+    .long 0                    # hidden sectors
+    .long 0                    # total sectors (32-bit, unused)
+    .byte 0                    # BIOS drive number (runtime value is in DL)
+    .byte 0                    # reserved
+    .byte 0x29                 # extended boot signature
+    .long 0x4D595343           # volume serial
+    .ascii "MYSCREEN OS"       # volume label (11 bytes)
+    .ascii "FAT12   "           # file system type
 
 boot_start:
     cli
@@ -24,9 +40,8 @@ boot_start:
     mov si, OFFSET FLAT:boot_msg
     call bios_puts
 
-    # Read 64 sectors after the boot sector into 0000:8000.
-    # The image is a standard 1.44 MB floppy; read one sector at a time so
-    # BIOS calls never cross a track or a 64 KiB DMA boundary.
+    # Read 64 kernel sectors (LBA 1..64) into 0000:8000. These are inside
+    # the 65 reserved sectors and do not overlap either FAT or the root dir.
     mov word ptr [load_offset], 0x8000
     mov byte ptr [cylinder], 0
     mov byte ptr [head], 0
@@ -76,7 +91,8 @@ sector_ready:
     dec byte ptr [sectors_left]
     jnz read_sector
 
-    # Transfer control to the 16-bit kernel at 0000:8000.
+    # The BIOS parameter block is static; restore the boot drive for kernel FS I/O.
+    mov dl, byte ptr [boot_drive]
     .byte 0xEA
     .word 0x8000
     .word 0x0000

@@ -13,4 +13,5 @@ SECTIONS
     .data : { *(.data*) } :data
     .bss : { *(.bss*) *(COMMON) } :data
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
+    ASSERT(. <= 0x10000, "kernel exceeds 16-bit real-mode address space")
 }
