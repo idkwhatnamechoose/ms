@@ -47,11 +47,27 @@ jobs:
           fat1 = 65 * 512
           fat2 = 74 * 512
           root = 83 * 512
+          data_lba = 97
           assert image[fat1:fat1 + 3] == b"\xF0\xFF\xFF"
           assert image[fat2:fat2 + 3] == b"\xF0\xFF\xFF"
-          assert image[fat1:fat1 + 9 * 512] == image[fat2:fat2 + 9 * 512]
-          assert not any(image[root:97 * 512])
-          print("FAT12 floppy layout, empty root directory, and boot signature are valid.")
+          fat = image[fat1:fat1 + 9 * 512]
+          assert fat == image[fat2:fat2 + 9 * 512]
+          root_data = image[root:data_lba * 512]
+          entry = root_data[:32]
+          assert entry[:11] == b"HELLO   COM"
+          assert entry[11] == 0x20
+          cluster = int.from_bytes(entry[26:28], "little")
+          size = int.from_bytes(entry[28:32], "little")
+          program = Path("build/HELLO.COM").read_bytes()
+          assert cluster >= 2 and size == len(program) > 0
+          fat_offset = cluster + cluster // 2
+          fat_pair = int.from_bytes(fat[fat_offset:fat_offset + 2], "little")
+          fat_value = (fat_pair >> 4) & 0x0FFF if cluster & 1 else fat_pair & 0x0FFF
+          assert fat_value >= 0x0FF8
+          data_offset = (data_lba + cluster - 2) * 512
+          assert image[data_offset:data_offset + size] == program
+          assert not any(root_data[32:])
+          print("FAT12 layout, HELLO.COM entry/data, and boot signature are valid.")
           PY
 
       - name: Boot image in QEMU

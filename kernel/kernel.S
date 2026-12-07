@@ -579,6 +579,21 @@ dispatch:
     test al, al
     jnz handle_color
 
+    # A valid 8.3 .COM filename can also be entered directly at the prompt.
+    mov byte ptr [file_command_length], 0
+    call parse_command_filename
+    cmp byte ptr [filename_valid], 1
+    jne dispatch_unknown
+    cmp byte ptr [filename_buf + 8], 'C'
+    jne dispatch_unknown
+    cmp byte ptr [filename_buf + 9], 'O'
+    jne dispatch_unknown
+    cmp byte ptr [filename_buf + 10], 'M'
+    jne dispatch_unknown
+    mov word ptr [program_args_ptr], si
+    jmp handle_com
+
+dispatch_unknown:
     mov si, OFFSET FLAT:unknown_command
     call puts
     ret
@@ -607,6 +622,8 @@ handle_help:
     mov si, OFFSET FLAT:help_line10
     call puts
     mov si, OFFSET FLAT:help_line11
+    call puts
+    mov si, OFFSET FLAT:help_line12
     call puts
     ret
 
@@ -858,7 +875,7 @@ welcome_line1:
 welcome_line2:
     .asciz "  VGA text console (80x25) | BIOS keyboard and clock.\r\n"
 welcome_line3:
-    .asciz "  FAT12 floppy A: DIR, TYPE, WRITE, DEL for file operations.\r\n"
+    .asciz "  FAT12 floppy A: files; type NAME.COM to run a program.\r\n"
 welcome_fs_ready:
     .asciz "  FAT12 volume mounted: A: (read/write).\r\n"
 welcome_fs_unavailable_message:
@@ -921,16 +938,18 @@ help_line10:
     .asciz "  DEL NAME          Delete a file from A:. Names use 8.3 format.\r\n"
 help_line11:
     .asciz "  REBOOT / HALT     Restart or stop the machine.\r\n"
+help_line12:
+    .asciz "  NAME.COM         Run a 16-bit COM program from A:.\r\n"
 about_line1:
     .asciz "MYSCREEN is a small, bootable x86 operating system written in assembly.\r\n"
 about_line2:
     .asciz "It boots through the PC BIOS and runs its kernel in 16-bit real mode.\r\n"
 about_line3:
-    .asciz "FAT12 floppy A: supports 8.3 text files with persistent disk writes.\r\n"
+    .asciz "FAT12 floppy A: supports 8.3 files and DOS-style COM programs.\r\n"
 version_prefix:
     .asciz "MYSCREEN OS version "
 version_suffix:
-    .asciz " (FAT12, 16-bit real-mode kernel)\r\n"
+    .asciz " (FAT12, COM, 16-bit real-mode kernel)\r\n"
 info_prefix:
     .asciz "System: MYSCREEN OS "
 info_line2:
@@ -948,7 +967,11 @@ dir_heading:
 dir_empty:
     .asciz "  (empty)\r\n"
 file_usage:
-    .asciz "Usage: DIR | TYPE/CAT NAME.EXT | WRITE NAME.EXT TEXT | DEL NAME.EXT\r\n"
+    .asciz "Use DIR, TYPE/CAT NAME, WRITE NAME TEXT, DEL NAME; type NAME.COM to run.\r\n"
+program_empty_message:
+    .asciz "COM program is empty.\r\n"
+program_too_large_message:
+    .asciz "COM program exceeds MYSCREEN's 60 KiB limit.\r\n"
 fs_unavailable_message:
     .asciz "FAT12 filesystem unavailable on drive A.\r\n"
 bad_filename_message:
@@ -1025,6 +1048,13 @@ file_remaining_high: .word 0
 file_sector_bytes: .word 0
 file_chain_steps: .word 0
 name_source: .word 0
+program_args_ptr: .word 0
+program_saved_ss: .word 0
+program_saved_sp: .word 0
+program_old_int20_offset: .word 0
+program_old_int20_segment: .word 0
+program_old_int21_offset: .word 0
+program_old_int21_segment: .word 0
 
 filename_buf: .space 11, 0
 display_name: .space 13, 0

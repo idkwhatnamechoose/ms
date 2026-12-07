@@ -4,6 +4,8 @@ OBJCOPY ?= objcopy
 PYTHON ?= python3
 QEMU ?= qemu-system-i386
 BUILD := build
+PROGRAMS ?= $(BUILD)/HELLO.COM
+PROGRAM_FLAGS = $(foreach program,$(PROGRAMS),--program $(program))
 
 .PHONY: all run clean
 
@@ -30,8 +32,14 @@ $(BUILD)/kernel.elf: $(BUILD)/kernel.o kernel/kernel.ld
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 	$(OBJCOPY) -O binary $< $@
 
-$(BUILD)/myscreen.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin tools/mkimage.py
-	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $@
+$(BUILD)/hello.o: programs/hello.S | $(BUILD)
+	$(AS) --32 -o $@ $<
+
+$(BUILD)/HELLO.COM: $(BUILD)/hello.o programs/com.ld
+	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/hello.o
+
+$(BUILD)/myscreen.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(PROGRAMS) tools/mkimage.py
+	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $@ $(PROGRAM_FLAGS)
 
 run: all
 	$(QEMU) -m 16M -drive file=$(BUILD)/myscreen.img,format=raw,if=floppy -boot order=a

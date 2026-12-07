@@ -11,6 +11,9 @@
 .equ FAT12_MAX_CLUSTER,     2784
 .equ FAT12_EOC_MIN,         0x0FF8
 .equ FAT12_EOC,             0x0FFF
+.equ COM_LOAD_SEGMENT,      0x1000
+.equ COM_LOAD_OFFSET,       0x0100
+.equ COM_MAX_SIZE,          0xF000
 
 # Load FAT1 and the complete root directory into RAM. All routines use BIOS
 # CHS reads/writes and one-sector transfers through io_buffer.
@@ -21,7 +24,18 @@ fs_init:
     push dx
     push si
     push di
+    push ds
+    push es
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
     mov byte ptr [fs_ready], 0
+
+    # Reset BIOS floppy state before each command so media swaps are seen.
+    xor ax, ax
+    mov dl, byte ptr [disk_drive]
+    int 0x13
+    jc fs_init_done
 
     mov word ptr [fs_lba], FAT12_FAT1_LBA
     mov word ptr [fs_sector_count], FAT12_FAT_SECTORS
@@ -44,6 +58,8 @@ fs_init:
     mov byte ptr [fs_ready], 1
 
 fs_init_done:
+    pop es
+    pop ds
     pop di
     pop si
     pop dx
@@ -512,6 +528,7 @@ handle_file_corrupt:
     ret
 
 handle_dir:
+    call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:dir_heading
@@ -549,6 +566,7 @@ handle_type:
 handle_cat:
     mov byte ptr [file_command_length], 3
 handle_type_common:
+    call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     call parse_command_filename
@@ -642,6 +660,7 @@ handle_type_done:
 
 handle_write:
     mov byte ptr [file_command_length], 5
+    call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     call parse_command_filename
@@ -738,6 +757,7 @@ handle_write_rollback:
 
 handle_delete:
     mov byte ptr [file_command_length], 3
+    call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     call parse_command_filename
@@ -760,6 +780,298 @@ handle_delete:
     mov si, OFFSET FLAT:filename_buf
     call print_fat_name
     call print_newline
+    ret
+
+# Load a DOS-style COM image into its own 64 KiB segment and transfer control.
+# Dispatch has already parsed filename_buf and saved the optional command tail.
+handle_com:
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    call find_file
+    cmp byte ptr [file_found], 1
+    jne handle_file_not_found
+
+    mov di, word ptr [file_entry_ptr]
+    mov ax, word ptr [di + 26]
+    mov word ptr [file_cluster], ax
+    mov ax, word ptr [di + 28]
+    mov word ptr [file_remaining_low], ax
+    mov ax, word ptr [di + 30]
+    mov word ptr [file_remaining_high], ax
+    cmp word ptr [file_remaining_high], 0
+    jne handle_com_too_large
+    cmp word ptr [file_remaining_low], 0
+    je handle_com_empty
+    cmp word ptr [file_remaining_low], COM_MAX_SIZE
+    ja handle_com_too_large
+
+    # Zero the complete program segment, including PSP and initial stack.
+    mov ax, COM_LOAD_SEGMENT
+    mov es, ax
+    xor di, di
+    xor ax, ax
+    mov cx, 0x8000
+    cld
+    rep stosw
+
+    mov di, COM_LOAD_OFFSET
+    mov word ptr [file_chain_steps], FAT12_CLUSTER_COUNT
+handle_com_load_cluster:
+    cmp word ptr [file_chain_steps], 0
+    je handle_com_file_corrupt
+    mov ax, word ptr [file_cluster]
+    cmp ax, 2
+    jb handle_com_file_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja handle_com_file_corrupt
+
+    cmp word ptr [file_remaining_low], 512
+    jae handle_com_full_sector
+    mov ax, word ptr [file_remaining_low]
+    mov word ptr [file_sector_bytes], ax
+    jmp handle_com_read_sector
+handle_com_full_sector:
+    mov word ptr [file_sector_bytes], 512
+handle_com_read_sector:
+    mov ax, word ptr [file_cluster]
+    sub ax, 2
+    add ax, FAT12_DATA_LBA
+    call disk_read_lba
+    jc handle_com_disk_error
+
+    mov si, OFFSET FLAT:io_buffer
+    mov cx, word ptr [file_sector_bytes]
+    rep movsb
+    mov ax, word ptr [file_remaining_low]
+    sub ax, word ptr [file_sector_bytes]
+    mov word ptr [file_remaining_low], ax
+    test ax, ax
+    jz handle_com_loaded
+
+    mov ax, word ptr [file_cluster]
+    call fat_get
+    cmp ax, FAT12_EOC_MIN
+    jae handle_com_file_corrupt
+    cmp ax, 2
+    jb handle_com_file_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja handle_com_file_corrupt
+    mov word ptr [file_cluster], ax
+    dec word ptr [file_chain_steps]
+    jmp handle_com_load_cluster
+
+handle_com_loaded:
+    # Minimal PSP: INT 20h termination stub, end segment, and command tail.
+    mov ax, COM_LOAD_SEGMENT
+    mov es, ax
+    mov word ptr es:[0], 0x20CD
+    mov word ptr es:[2], 0x2000
+    mov si, word ptr [program_args_ptr]
+    mov di, 0x0081
+    xor cx, cx
+    cmp byte ptr [si], 0
+    je handle_com_copy_tail
+    mov byte ptr es:[di], ' '
+    inc di
+    inc cx
+handle_com_copy_tail:
+    cmp byte ptr [si], 0
+    je handle_com_tail_done
+    cmp cx, 126
+    jae handle_com_tail_done
+    lodsb
+    stosb
+    inc cx
+    jmp handle_com_copy_tail
+handle_com_tail_done:
+    mov byte ptr es:[0x0080], cl
+    mov byte ptr es:[di], 0x0D
+    mov word ptr es:[0xFFFE], 0
+
+    # Restore the kernel's normal DS:ES=0000:0000 before saving its context.
+    push ax
+    mov ax, ds
+    mov es, ax
+    pop ax
+
+    # Save the shell context and the existing DOS interrupt vectors.
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push bp
+    push ds
+    push es
+    pushf
+    cli
+    mov ax, ss
+    mov word ptr [program_saved_ss], ax
+    mov ax, sp
+    mov word ptr [program_saved_sp], ax
+
+    mov ax, word ptr [0x0080]
+    mov word ptr [program_old_int20_offset], ax
+    mov ax, word ptr [0x0082]
+    mov word ptr [program_old_int20_segment], ax
+    mov ax, word ptr [0x0084]
+    mov word ptr [program_old_int21_offset], ax
+    mov ax, word ptr [0x0086]
+    mov word ptr [program_old_int21_segment], ax
+
+    mov ax, OFFSET FLAT:program_exit_interrupt
+    mov word ptr [0x0080], ax
+    mov word ptr [0x0082], 0
+    mov ax, OFFSET FLAT:program_int21
+    mov word ptr [0x0084], ax
+    mov word ptr [0x0086], 0
+
+    cli
+    mov ax, COM_LOAD_SEGMENT
+    mov ss, ax
+    mov sp, 0xFFFE
+    mov ds, ax
+    mov es, ax
+    xor ax, ax
+    xor bx, bx
+    xor cx, cx
+    xor dx, dx
+    xor si, si
+    xor di, di
+    xor bp, bp
+    sti
+    ljmp COM_LOAD_SEGMENT, COM_LOAD_OFFSET
+
+handle_com_empty:
+    mov si, OFFSET FLAT:program_empty_message
+    call puts
+    ret
+handle_com_too_large:
+    mov si, OFFSET FLAT:program_too_large_message
+    call puts
+    ret
+handle_com_file_corrupt:
+    xor ax, ax
+    mov es, ax
+    jmp handle_file_corrupt
+handle_com_disk_error:
+    xor ax, ax
+    mov es, ax
+    jmp handle_disk_error
+
+# INT 20h and INT 21h/AH=4Ch terminate the COM program without returning to it.
+program_exit_interrupt:
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ax, word ptr [program_saved_ss]
+    mov ss, ax
+    mov sp, word ptr [program_saved_sp]
+    jmp program_return
+
+# Minimal DOS console API: INT 21h/AH=02h, AH=09h, and AH=4Ch.
+program_int21:
+    cmp ah, 0x4C
+    je program_exit_interrupt
+    cmp ah, 0x02
+    je program_int21_char
+    cmp ah, 0x09
+    je program_int21_string
+    iret
+
+program_int21_char:
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push bp
+    push ds
+    push es
+    mov al, dl
+    xor bx, bx
+    mov ds, bx
+    call putc
+    pop es
+    pop ds
+    pop bp
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    iret
+
+program_int21_string:
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push bp
+    push ds
+    push es
+    mov ax, ds
+    mov es, ax
+    xor ax, ax
+    mov ds, ax
+    mov si, dx
+program_int21_string_loop:
+    mov al, byte ptr es:[si]
+    cmp al, '$'
+    je program_int21_string_done
+    inc si
+    call putc
+    jmp program_int21_string_loop
+program_int21_string_done:
+    mov al, '$'
+    pop es
+    pop ds
+    pop bp
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    iret
+
+program_return:
+    mov ax, word ptr [program_old_int20_offset]
+    mov word ptr [0x0080], ax
+    mov ax, word ptr [program_old_int20_segment]
+    mov word ptr [0x0082], ax
+    mov ax, word ptr [program_old_int21_offset]
+    mov word ptr [0x0084], ax
+    mov ax, word ptr [program_old_int21_segment]
+    mov word ptr [0x0086], ax
+
+    # Reconcile the shell's cursor with BIOS programs that used INT 10h.
+    mov ah, 0x03
+    xor bx, bx
+    int 0x10
+    xor ax, ax
+    mov al, dh
+    mov bx, 80
+    mul bx
+    xor bx, bx
+    mov bl, dl
+    add ax, bx
+    mov word ptr [cursor_pos], ax
+    call print_newline
+
+    popf
+    pop es
+    pop ds
+    pop bp
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
     ret
 
 # Convert the 11-byte FAT short name at SI into display_name and print it.
