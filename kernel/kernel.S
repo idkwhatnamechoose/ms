@@ -28,8 +28,11 @@ shell_loop:
     mov al, byte ptr [text_color]
     mov byte ptr [saved_color], al
     mov byte ptr [text_color], 0x0B
-    mov si, OFFSET FLAT:prompt
-    call puts
+    call print_cwd_path
+    mov al, '>'
+    call putc
+    mov al, ' '
+    call putc
     mov al, byte ptr [saved_color]
     mov byte ptr [text_color], al
 
@@ -510,6 +513,16 @@ dispatch:
     call string_equals
     test al, al
     jnz handle_dir
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_dir
+    call starts_with
+    test al, al
+    jnz handle_dir
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_ls
+    call starts_with
+    test al, al
+    jnz handle_dir
 
     mov si, OFFSET FLAT:input_buf
     mov di, OFFSET FLAT:kw_type
@@ -556,6 +569,81 @@ dispatch:
     jnz handle_delete
 
     mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_cd
+    call string_equals
+    test al, al
+    jnz handle_cd
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_cd
+    call starts_with
+    test al, al
+    jnz handle_cd
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_md
+    call string_equals
+    test al, al
+    jnz handle_directory_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_md
+    call starts_with
+    test al, al
+    jnz handle_mkdir_md
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_mkdir
+    call string_equals
+    test al, al
+    jnz handle_directory_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_mkdir
+    call starts_with
+    test al, al
+    jnz handle_mkdir_mkdir
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_rd
+    call string_equals
+    test al, al
+    jnz handle_directory_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_rd
+    call starts_with
+    test al, al
+    jnz handle_rmdir_rd
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_rmdir
+    call string_equals
+    test al, al
+    jnz handle_directory_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_rmdir
+    call starts_with
+    test al, al
+    jnz handle_rmdir_rmdir
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_copy
+    call string_equals
+    test al, al
+    jnz handle_two_path_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_copy
+    call starts_with
+    test al, al
+    jnz handle_copy
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_ren
+    call string_equals
+    test al, al
+    jnz handle_two_path_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_ren
+    call starts_with
+    test al, al
+    jnz handle_ren
+
+    mov si, OFFSET FLAT:input_buf
     mov di, OFFSET FLAT:kw_echo
     call string_equals
     test al, al
@@ -579,10 +667,15 @@ dispatch:
     test al, al
     jnz handle_color
 
-    # A valid 8.3 .COM filename can also be entered directly at the prompt.
-    mov byte ptr [file_command_length], 0
-    call parse_command_filename
-    cmp byte ptr [filename_valid], 1
+    # A path to a valid 8.3 .COM file can be entered directly at the prompt.
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne dispatch_unknown
+    mov si, OFFSET FLAT:input_raw_buf
+    call skip_spaces
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
     jne dispatch_unknown
     cmp byte ptr [filename_buf + 8], 'C'
     jne dispatch_unknown
@@ -624,6 +717,10 @@ handle_help:
     mov si, OFFSET FLAT:help_line11
     call puts
     mov si, OFFSET FLAT:help_line12
+    call puts
+    mov si, OFFSET FLAT:help_line13
+    call puts
+    mov si, OFFSET FLAT:help_line14
     call puts
     ret
 
@@ -875,7 +972,7 @@ welcome_line1:
 welcome_line2:
     .asciz "  VGA text console (80x25) | BIOS keyboard and clock.\r\n"
 welcome_line3:
-    .asciz "  FAT12 floppy A: files; type NAME.COM to run a program.\r\n"
+    .asciz "  FAT12 A: directories and files; type NAME.COM to run a program.\r\n"
 welcome_fs_ready:
     .asciz "  FAT12 volume mounted: A: (read/write).\r\n"
 welcome_fs_unavailable_message:
@@ -900,12 +997,28 @@ kw_type:   .asciz "TYPE"
 kw_cat:    .asciz "CAT"
 kw_write:  .asciz "WRITE"
 kw_del:    .asciz "DEL"
+kw_cd:     .asciz "CD"
+kw_md:     .asciz "MD"
+kw_mkdir:  .asciz "MKDIR"
+kw_rd:     .asciz "RD"
+kw_rmdir:  .asciz "RMDIR"
+kw_copy:   .asciz "COPY"
+kw_ren:    .asciz "REN"
 kw_echo:   .asciz "ECHO"
 kw_color:  .asciz "COLOR"
 prefix_type:  .asciz "TYPE "
 prefix_cat:   .asciz "CAT "
 prefix_write: .asciz "WRITE "
 prefix_del:   .asciz "DEL "
+prefix_dir:   .asciz "DIR "
+prefix_ls:    .asciz "LS "
+prefix_cd:    .asciz "CD "
+prefix_md:    .asciz "MD "
+prefix_mkdir: .asciz "MKDIR "
+prefix_rd:    .asciz "RD "
+prefix_rmdir: .asciz "RMDIR "
+prefix_copy:  .asciz "COPY "
+prefix_ren:   .asciz "REN "
 prefix_echo:  .asciz "ECHO "
 prefix_color: .asciz "COLOR "
 kw_cyan:   .asciz "CYAN"
@@ -917,39 +1030,43 @@ kw_red:    .asciz "RED"
 help_title:
     .asciz "Available commands:\r\n"
 help_line1:
-    .asciz "  HELP             Show this command list.\r\n"
+    .asciz "  CD [path]         Show or change the current directory.\r\n"
 help_line2:
-    .asciz "  ABOUT, VER, INFO  About this OS and its build.\r\n"
+    .asciz "  MD path / RD path Create or remove an empty directory.\r\n"
 help_line3:
-    .asciz "  TIME             Read the BIOS real-time clock.\r\n"
+    .asciz "  DIR [path] / LS   List the current or named directory.\r\n"
 help_line4:
-    .asciz "  ECHO <text>       Print a line of text.\r\n"
+    .asciz "  TYPE / CAT path   Print a text file.\r\n"
 help_line5:
-    .asciz "  COLOR <name>      Set CYAN, GREEN, AMBER, WHITE, or RED.\r\n"
+    .asciz "  DEL path          Delete a file.\r\n"
 help_line6:
-    .asciz "  CLEAR / CLS       Clear the display.\r\n"
+    .asciz "  COPY src dst      Copy a file; dst may name a directory.\r\n"
 help_line7:
-    .asciz "  DIR / LS          List files on floppy A:.\r\n"
+    .asciz "  REN old new       Rename within the same directory.\r\n"
 help_line8:
-    .asciz "  TYPE / CAT NAME   Print a text file from A:.\r\n"
+    .asciz "  WRITE path text   Save or replace a text file.\r\n"
 help_line9:
-    .asciz "  WRITE NAME TEXT   Save or replace a text file on A:.\r\n"
+    .asciz "  NAME.COM          Run a 16-bit COM program from A:.\r\n"
 help_line10:
-    .asciz "  DEL NAME          Delete a file from A:. Names use 8.3 format.\r\n"
+    .asciz "  HELP              Show this command list.\r\n"
 help_line11:
-    .asciz "  REBOOT / HALT     Restart or stop the machine.\r\n"
+    .asciz "  VER, INFO, ABOUT  About this OS and its build.\r\n"
 help_line12:
-    .asciz "  NAME.COM         Run a 16-bit COM program from A:.\r\n"
+    .asciz "  TIME              Read the BIOS real-time clock.\r\n"
+help_line13:
+    .asciz "  ECHO / COLOR      Print text or change console color.\r\n"
+help_line14:
+    .asciz "  CLEAR/CLS, REBOOT, HALT. Paths use 8.3 names on A:.\r\n"
 about_line1:
     .asciz "MYSCREEN is a small, bootable x86 operating system written in assembly.\r\n"
 about_line2:
     .asciz "It boots through the PC BIOS and runs its kernel in 16-bit real mode.\r\n"
 about_line3:
-    .asciz "FAT12 floppy A: supports 8.3 files and DOS-style COM programs.\r\n"
+    .asciz "FAT12 A: directories, 8.3 files, and DOS-style COM programs are supported.\r\n"
 version_prefix:
     .asciz "MYSCREEN OS version "
 version_suffix:
-    .asciz " (FAT12, COM, 16-bit real-mode kernel)\r\n"
+    .asciz " (FAT12 directories, COM, 16-bit real-mode kernel)\r\n"
 info_prefix:
     .asciz "System: MYSCREEN OS "
 info_line2:
@@ -963,11 +1080,23 @@ info_fs_ready:
 info_fs_unavailable_message:
     .asciz "Filesystem: FAT12 floppy A: unavailable.\r\n"
 dir_heading:
-    .asciz "Files on A:\r\n"
+    .asciz "Directory of "
+dir_entry_suffix:
+    .asciz "  <DIR>"
 dir_empty:
     .asciz "  (empty)\r\n"
+current_directory_prefix:
+    .asciz "Current directory: "
+directory_created_prefix:
+    .asciz "Created directory: "
+directory_removed_prefix:
+    .asciz "Removed directory: "
+directory_usage:
+    .asciz "Use CD [path], MD path, or RD path. Paths use 8.3 names on A:.\r\n"
+two_path_usage:
+    .asciz "Use COPY source destination or REN oldname newname.\r\n"
 file_usage:
-    .asciz "Use DIR, TYPE/CAT NAME, WRITE NAME TEXT, DEL NAME; type NAME.COM to run.\r\n"
+    .asciz "Use DIR [path], TYPE/CAT path, WRITE path text, or DEL path.\r\n"
 program_empty_message:
     .asciz "COM program is empty.\r\n"
 program_too_large_message:
@@ -976,12 +1105,32 @@ fs_unavailable_message:
     .asciz "FAT12 filesystem unavailable on drive A.\r\n"
 bad_filename_message:
     .asciz "Use a valid 8.3 name, for example NOTE.TXT.\r\n"
+bad_path_message:
+    .asciz "Invalid path. Use A:\\, backslash or slash separators, and 8.3 names.\r\n"
+path_not_found_message:
+    .asciz "Path not found or not a directory on A:.\r\n"
 file_not_found_message:
     .asciz "File not found on A:.\r\n"
+file_exists_message:
+    .asciz "A file or directory with that name already exists.\r\n"
+not_a_file_message:
+    .asciz "The path names a directory, not a file.\r\n"
+not_a_directory_message:
+    .asciz "The path does not name a directory.\r\n"
+directory_not_empty_message:
+    .asciz "Directory is not empty.\r\n"
+directory_current_message:
+    .asciz "Cannot remove the current directory or one of its parents.\r\n"
+rename_same_directory_message:
+    .asciz "REN can only rename within the same directory.\r\n"
+copy_same_file_message:
+    .asciz "Source and destination are the same file; nothing copied.\r\n"
+rename_same_name_message:
+    .asciz "Source and destination names are identical.\r\n"
 file_disk_error_message:
     .asciz "Disk A read/write failed.\r\n"
 directory_full_message:
-    .asciz "Root directory on A: is full.\r\n"
+    .asciz "Directory on A: is full.\r\n"
 disk_full_message:
     .asciz "No free clusters on disk A:.\r\n"
 file_too_long_message:
@@ -992,6 +1141,14 @@ file_saved_prefix:
     .asciz "Saved on A: "
 file_deleted_prefix:
     .asciz "Deleted from A: "
+file_copied_prefix:
+    .asciz "Copied to A: "
+file_renamed_prefix:
+    .asciz "Renamed to "
+dot_name:
+    .ascii ".          "
+dotdot_name:
+    .ascii "..         "
 time_label:
     .asciz "BIOS clock: "
 time_error:
@@ -1024,9 +1181,30 @@ filename_valid: .byte 0
 filename_base_len: .byte 0
 filename_ext_len: .byte 0
 filename_dot_seen: .byte 0
-directory_count: .byte 0
+directory_count: .word 0
 file_found: .byte 0
 file_command_length: .byte 0
+path_separator_seen: .byte 0
+path_mode: .byte 0
+path_error: .byte 0
+path_had_component: .byte 0
+path_trailing_separator: .byte 0
+path_absolute: .byte 0
+path_special_component: .byte 0
+path_work_depth: .byte 0
+cwd_depth: .byte 0
+path_print_depth: .byte 0
+path_print_index: .byte 0
+path_scan_index: .byte 0
+cwd_scan_index: .byte 0
+free_candidate_set: .byte 0
+dir_error: .byte 0
+dir_corrupt: .byte 0
+dir_slot_extended: .byte 0
+dir_reserve_error: .byte 0
+dir_empty_result: .byte 0
+copy_dest_exists: .byte 0
+copy_error: .byte 0
 
 io_lba: .word 0
 fs_lba: .word 0
@@ -1048,6 +1226,40 @@ file_remaining_high: .word 0
 file_sector_bytes: .word 0
 file_chain_steps: .word 0
 name_source: .word 0
+dir_search_cluster: .word 0
+dir_entry_cluster: .word 0
+dir_chain_tail: .word 0
+dir_scan_cluster: .word 0
+dir_scan_steps: .word 0
+free_entry_cluster: .word 0
+free_entry_offset: .word 0
+dir_parent_tail: .word 0
+dir_new_cluster: .word 0
+dir_io_cluster: .word 0
+path_result_parent: .word 0
+path_result_cluster: .word 0
+path_scan_ptr: .word 0
+path_entry_cluster: .word 0
+path_print_names_ptr: .word 0
+directory_list_cluster: .word 0
+new_directory_parent: .word 0
+new_directory_cluster: .word 0
+rd_target_cluster: .word 0
+copy_dest_input_ptr: .word 0
+copy_src_parent: .word 0
+copy_src_cluster: .word 0
+copy_src_size_low: .word 0
+copy_src_size_high: .word 0
+copy_dest_parent: .word 0
+copy_old_dest_cluster: .word 0
+copy_new_first: .word 0
+copy_new_prev: .word 0
+copy_new_cluster: .word 0
+copy_remaining_low: .word 0
+copy_remaining_high: .word 0
+copy_chain_steps: .word 0
+rename_dest_input_ptr: .word 0
+rename_source_parent: .word 0
 program_args_ptr: .word 0
 program_saved_ss: .word 0
 program_saved_sp: .word 0
@@ -1058,6 +1270,14 @@ program_old_int21_segment: .word 0
 
 filename_buf: .space 11, 0
 display_name: .space 13, 0
+copy_src_name: .space 11, 0
+rename_source_name: .space 11, 0
+rename_dest_name: .space 11, 0
+path_work_clusters: .space MAX_PATH_DEPTH * 2, 0
+cwd_clusters: .space MAX_PATH_DEPTH * 2, 0
+path_work_names: .space MAX_PATH_DEPTH * 11, 0
+cwd_names: .space MAX_PATH_DEPTH * 11, 0
 io_buffer: .space 512, 0
+dir_buffer: .space 512, 0
 fat_buffer: .space 4608, 0
 root_buffer: .space 7168, 0

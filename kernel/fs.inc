@@ -11,12 +11,14 @@
 .equ FAT12_MAX_CLUSTER,     2784
 .equ FAT12_EOC_MIN,         0x0FF8
 .equ FAT12_EOC,             0x0FFF
+.equ FAT12_DIR_ENTRIES_PER_CLUSTER, 16
+.equ MAX_PATH_DEPTH,        32
 .equ COM_LOAD_SEGMENT,      0x1000
 .equ COM_LOAD_OFFSET,       0x0100
 .equ COM_MAX_SIZE,          0xF000
 
-# Load FAT1 and the complete root directory into RAM. All routines use BIOS
-# CHS reads/writes and one-sector transfers through io_buffer.
+# Load FAT1 and the complete root directory into RAM. Subdirectory sectors are
+# fetched on demand; BIOS CHS transfers use the one-sector io_buffer.
 fs_init:
     push ax
     push bx
@@ -356,6 +358,7 @@ parse_filename:
     mov byte ptr [filename_base_len], 0
     mov byte ptr [filename_ext_len], 0
     mov byte ptr [filename_dot_seen], 0
+    mov byte ptr [path_separator_seen], 0
     mov di, OFFSET FLAT:filename_buf
     mov cx, 11
     mov al, ' '
@@ -371,6 +374,10 @@ parse_filename_char:
     jz parse_filename_end_nul
     cmp al, ' '
     je parse_filename_end
+    cmp al, '/'
+    je parse_filename_separator
+    cmp al, 0x5C
+    je parse_filename_separator
     cmp al, '.'
     jne parse_filename_normal
     cmp byte ptr [filename_dot_seen], 0
@@ -420,11 +427,18 @@ parse_filename_extension:
     inc byte ptr [filename_ext_len]
     jmp parse_filename_char
 
+parse_filename_separator:
+    mov byte ptr [path_separator_seen], 1
+    cmp byte ptr [filename_base_len], 0
+    je parse_filename_bad
+    jmp parse_filename_end
 parse_filename_end_nul:
     dec si
 parse_filename_end:
     cmp byte ptr [filename_base_len], 0
     je parse_filename_bad
+    cmp byte ptr [path_separator_seen], 1
+    je parse_filename_done
     call skip_spaces
     jmp parse_filename_done
 parse_filename_bad:
@@ -436,50 +450,613 @@ parse_filename_done:
     pop ax
     ret
 
-# Search root_buffer. Returns file_found, file_entry_ptr, and free slot pointer.
+# Search one FAT directory. dir_search_cluster=0 selects root_buffer; a
+# nonzero cluster selects a chained 16-entry-per-sector subdirectory.
 find_file:
+find_entry:
     mov byte ptr [file_found], 0
+    mov byte ptr [dir_error], 0
+    mov byte ptr [dir_corrupt], 0
+    mov byte ptr [free_candidate_set], 0
     mov word ptr [file_entry_ptr], 0
     mov word ptr [free_entry_ptr], 0
+    mov word ptr [dir_entry_cluster], 0
+    mov word ptr [dir_chain_tail], 0
+    cmp word ptr [dir_search_cluster], 0
+    jne find_entry_subdirectory
+
     mov di, OFFSET FLAT:root_buffer
     mov cx, FAT12_ROOT_ENTRIES
-find_file_loop:
+find_entry_root_loop:
     cmp byte ptr [di], 0
-    je find_file_end_marker
+    je find_entry_root_end
     cmp byte ptr [di], 0xE5
-    je find_file_deleted
+    je find_entry_root_deleted
     mov al, byte ptr [di + 11]
-    test al, 0x18
-    jnz find_file_next
+    test al, 0x08
+    jnz find_entry_root_next
     push cx
     push di
+    push si
     mov si, OFFSET FLAT:filename_buf
     mov cx, 11
     repe cmpsb
+    pop si
     pop di
     pop cx
-    je find_file_found
-find_file_next:
+    je find_entry_root_found
+find_entry_root_next:
     add di, 32
-    loop find_file_loop
-    jmp find_file_done
-find_file_deleted:
+    loop find_entry_root_loop
+    jmp find_entry_root_done
+find_entry_root_deleted:
     cmp word ptr [free_entry_ptr], 0
-    jne find_file_next
+    jne find_entry_root_next
     mov word ptr [free_entry_ptr], di
-    jmp find_file_next
-find_file_end_marker:
+    jmp find_entry_root_next
+find_entry_root_end:
     cmp word ptr [free_entry_ptr], 0
-    jne find_file_done
+    jne find_entry_root_done
     mov word ptr [free_entry_ptr], di
-    jmp find_file_done
-find_file_found:
+    jmp find_entry_root_done
+find_entry_root_found:
     mov word ptr [file_entry_ptr], di
     mov byte ptr [file_found], 1
     ret
-find_file_done:
+find_entry_root_done:
     mov ax, word ptr [free_entry_ptr]
     mov word ptr [file_entry_ptr], ax
+    ret
+
+find_entry_subdirectory:
+    mov ax, word ptr [dir_search_cluster]
+    cmp ax, 2
+    jb find_entry_bad_chain
+    cmp ax, FAT12_MAX_CLUSTER
+    ja find_entry_bad_chain
+    mov word ptr [dir_scan_cluster], ax
+    mov word ptr [dir_scan_steps], FAT12_CLUSTER_COUNT
+find_entry_sub_cluster:
+    mov ax, word ptr [dir_scan_cluster]
+    call directory_load_cluster
+    jc find_entry_disk_error
+    mov di, OFFSET FLAT:dir_buffer
+    mov cx, FAT12_DIR_ENTRIES_PER_CLUSTER
+find_entry_sub_loop:
+    cmp byte ptr [di], 0
+    je find_entry_sub_end_marker
+    cmp byte ptr [di], 0xE5
+    je find_entry_sub_deleted
+    mov al, byte ptr [di + 11]
+    test al, 0x08
+    jnz find_entry_sub_next
+    push cx
+    push di
+    push si
+    mov si, OFFSET FLAT:filename_buf
+    mov cx, 11
+    repe cmpsb
+    pop si
+    pop di
+    pop cx
+    je find_entry_sub_found
+find_entry_sub_next:
+    add di, 32
+    loop find_entry_sub_loop
+    jmp find_entry_sub_follow_chain
+find_entry_sub_deleted:
+    cmp byte ptr [free_candidate_set], 0
+    jne find_entry_sub_next
+    mov byte ptr [free_candidate_set], 1
+    mov ax, word ptr [dir_scan_cluster]
+    mov word ptr [free_entry_cluster], ax
+    mov ax, di
+    sub ax, OFFSET FLAT:dir_buffer
+    mov word ptr [free_entry_offset], ax
+    jmp find_entry_sub_next
+find_entry_sub_end_marker:
+    cmp byte ptr [free_candidate_set], 0
+    jne find_entry_sub_mark_tail
+    mov byte ptr [free_candidate_set], 1
+    mov ax, word ptr [dir_scan_cluster]
+    mov word ptr [free_entry_cluster], ax
+    mov ax, di
+    sub ax, OFFSET FLAT:dir_buffer
+    mov word ptr [free_entry_offset], ax
+find_entry_sub_mark_tail:
+    mov ax, word ptr [dir_scan_cluster]
+    mov word ptr [dir_chain_tail], ax
+    jmp find_entry_sub_finish
+find_entry_sub_found:
+    mov word ptr [file_entry_ptr], di
+    mov ax, word ptr [dir_scan_cluster]
+    mov word ptr [dir_entry_cluster], ax
+    mov byte ptr [file_found], 1
+    ret
+
+find_entry_sub_follow_chain:
+    mov ax, word ptr [dir_scan_cluster]
+    call fat_get
+    cmp ax, FAT12_EOC_MIN
+    jae find_entry_sub_chain_end
+    cmp ax, 2
+    jb find_entry_bad_chain
+    cmp ax, FAT12_MAX_CLUSTER
+    ja find_entry_bad_chain
+    mov word ptr [dir_scan_cluster], ax
+    dec word ptr [dir_scan_steps]
+    jnz find_entry_sub_cluster
+find_entry_bad_chain:
+    mov byte ptr [dir_corrupt], 1
+    ret
+find_entry_sub_chain_end:
+    mov ax, word ptr [dir_scan_cluster]
+    mov word ptr [dir_chain_tail], ax
+find_entry_sub_finish:
+    cmp byte ptr [free_candidate_set], 1
+    jne find_entry_sub_done
+    mov ax, word ptr [free_entry_cluster]
+    call directory_load_cluster
+    jc find_entry_disk_error
+    mov di, OFFSET FLAT:dir_buffer
+    add di, word ptr [free_entry_offset]
+    mov word ptr [free_entry_ptr], di
+    mov word ptr [file_entry_ptr], di
+    mov ax, word ptr [free_entry_cluster]
+    mov word ptr [dir_entry_cluster], ax
+find_entry_sub_done:
+    ret
+find_entry_disk_error:
+    mov byte ptr [dir_error], 1
+    ret
+
+# Reserve a free entry after find_entry. Full subdirectories grow by one cluster.
+# dir_reserve_error: 1=directory full, 2=disk full, 3=corrupt chain.
+directory_reserve_entry:
+    mov byte ptr [dir_slot_extended], 0
+    mov byte ptr [dir_reserve_error], 0
+    cmp word ptr [free_entry_ptr], 0
+    jne directory_reserve_ok
+    cmp word ptr [dir_search_cluster], 0
+    je directory_reserve_full
+    mov ax, word ptr [dir_chain_tail]
+    cmp ax, 2
+    jb directory_reserve_corrupt
+    mov word ptr [dir_parent_tail], ax
+    call allocate_cluster
+    jc directory_reserve_disk_full
+    mov word ptr [dir_new_cluster], ax
+    mov ax, word ptr [dir_parent_tail]
+    mov dx, word ptr [dir_new_cluster]
+    call fat_set
+    mov ax, word ptr [dir_new_cluster]
+    mov word ptr [dir_entry_cluster], ax
+    mov di, OFFSET FLAT:dir_buffer
+    xor ax, ax
+    mov cx, 256
+    cld
+    rep stosw
+    mov word ptr [free_entry_ptr], OFFSET FLAT:dir_buffer
+    mov word ptr [file_entry_ptr], OFFSET FLAT:dir_buffer
+    mov byte ptr [dir_slot_extended], 1
+    clc
+    ret
+directory_reserve_full:
+    mov byte ptr [dir_reserve_error], 1
+    stc
+    ret
+directory_reserve_disk_full:
+    mov byte ptr [dir_reserve_error], 2
+    stc
+    ret
+directory_reserve_corrupt:
+    mov byte ptr [dir_reserve_error], 3
+    stc
+    ret
+directory_reserve_ok:
+    clc
+    ret
+
+# Read/write one data cluster into/from dir_buffer. AX selects the cluster.
+directory_load_cluster:
+    mov word ptr [dir_io_cluster], ax
+    cmp ax, 2
+    jb directory_load_bad_cluster
+    cmp ax, FAT12_MAX_CLUSTER
+    ja directory_load_bad_cluster
+    sub ax, 2
+    add ax, FAT12_DATA_LBA
+    call disk_read_lba
+    jc directory_load_done
+    push ax
+    push cx
+    push si
+    push di
+    push es
+    xor ax, ax
+    mov es, ax
+    mov si, OFFSET FLAT:io_buffer
+    mov di, OFFSET FLAT:dir_buffer
+    mov cx, 256
+    cld
+    rep movsw
+    pop es
+    pop di
+    pop si
+    pop cx
+    pop ax
+    clc
+    ret
+directory_load_bad_cluster:
+    stc
+directory_load_done:
+    ret
+
+directory_write_cluster:
+    mov word ptr [dir_io_cluster], ax
+    cmp ax, 2
+    jb directory_write_bad_cluster
+    cmp ax, FAT12_MAX_CLUSTER
+    ja directory_write_bad_cluster
+    push ax
+    push cx
+    push si
+    push di
+    push es
+    xor ax, ax
+    mov es, ax
+    mov si, OFFSET FLAT:dir_buffer
+    mov di, OFFSET FLAT:io_buffer
+    mov cx, 256
+    cld
+    rep movsw
+    pop es
+    pop di
+    pop si
+    pop cx
+    pop ax
+    sub ax, 2
+    add ax, FAT12_DATA_LBA
+    call disk_write_lba
+    ret
+directory_write_bad_cluster:
+    stc
+    ret
+
+sync_entry_directory:
+    cmp word ptr [dir_entry_cluster], 0
+    je fs_sync_root
+    mov ax, word ptr [dir_entry_cluster]
+    call directory_write_cluster
+    ret
+
+# Resolve a DOS-style path. SI points at one token. path_mode=0 returns its
+# parent cluster/name; path_mode=1 resolves the complete token as a directory.
+# The path may be relative to cwd or absolute with A:\ or a leading slash.
+path_resolve:
+    push ax
+    push bx
+    push cx
+    push dx
+    push di
+    mov byte ptr [path_error], 0
+    mov byte ptr [path_had_component], 0
+    mov byte ptr [path_trailing_separator], 0
+    mov byte ptr [path_absolute], 0
+    mov word ptr [path_result_parent], 0
+    mov word ptr [path_result_cluster], 0
+
+    mov al, byte ptr [si]
+    cmp al, 'a'
+    jb path_drive_check
+    cmp al, 'z'
+    ja path_drive_check
+    sub al, 32
+path_drive_check:
+    cmp al, 'A'
+    jb path_leading_separator
+    cmp al, 'Z'
+    ja path_leading_separator
+    cmp byte ptr [si + 1], ':'
+    jne path_leading_separator
+    cmp al, 'A'
+    jne path_bad_path
+    add si, 2
+    cmp byte ptr [si], '/'
+    je path_drive_absolute
+    cmp byte ptr [si], 0x5C
+    jne path_setup_work
+path_drive_absolute:
+    mov byte ptr [path_absolute], 1
+    inc si
+    jmp path_setup_work
+path_leading_separator:
+    cmp byte ptr [si], '/'
+    je path_root_absolute
+    cmp byte ptr [si], 0x5C
+    jne path_setup_work
+path_root_absolute:
+    mov byte ptr [path_absolute], 1
+    inc si
+path_setup_work:
+    cmp byte ptr [path_absolute], 1
+    je path_work_root
+    call path_copy_cwd_to_work
+    jmp path_scan_loop
+path_work_root:
+    mov byte ptr [path_work_depth], 0
+
+path_scan_loop:
+    cmp byte ptr [si], '/'
+    je path_skip_separator
+    cmp byte ptr [si], 0x5C
+    jne path_scan_component
+path_skip_separator:
+    inc si
+    mov byte ptr [path_trailing_separator], 1
+    jmp path_scan_loop
+path_scan_component:
+    cmp byte ptr [si], 0
+    je path_finish_directory
+    cmp byte ptr [si], ' '
+    je path_finish_directory
+    mov byte ptr [path_trailing_separator], 0
+
+    # Recognize the special DOS components . and .. before short-name parsing.
+    cmp byte ptr [si], '.'
+    jne path_parse_normal
+    cmp byte ptr [si + 1], '.'
+    je path_check_parent_component
+    mov al, byte ptr [si + 1]
+    cmp al, 0
+    je path_single_dot
+    cmp al, ' '
+    je path_single_dot
+    cmp al, '/'
+    je path_single_dot
+    cmp al, 0x5C
+    je path_single_dot
+    jmp path_parse_normal
+path_check_parent_component:
+    mov al, byte ptr [si + 2]
+    cmp al, 0
+    je path_parent_component
+    cmp al, ' '
+    je path_parent_component
+    cmp al, '/'
+    je path_parent_component
+    cmp al, 0x5C
+    je path_parent_component
+    jmp path_parse_normal
+path_single_dot:
+    inc si
+    mov byte ptr [path_special_component], 1
+    jmp path_special_delimiter
+path_parent_component:
+    add si, 2
+    mov byte ptr [path_special_component], 2
+path_special_delimiter:
+    mov byte ptr [path_separator_seen], 0
+    cmp byte ptr [si], '/'
+    je path_special_slash
+    cmp byte ptr [si], 0x5C
+    je path_special_slash
+    cmp byte ptr [si], ' '
+    jne path_special_done
+    inc si
+    call skip_spaces
+    jmp path_special_done
+path_special_slash:
+    inc si
+    mov byte ptr [path_separator_seen], 1
+    mov byte ptr [path_trailing_separator], 1
+path_special_done:
+    mov byte ptr [path_had_component], 1
+    cmp byte ptr [path_mode], 0
+    jne path_apply_special
+    cmp byte ptr [path_separator_seen], 1
+    jne path_bad_path
+path_apply_special:
+    cmp byte ptr [path_special_component], 2
+    jne path_scan_loop
+    cmp byte ptr [path_work_depth], 0
+    je path_scan_loop
+    dec byte ptr [path_work_depth]
+    jmp path_scan_loop
+
+path_parse_normal:
+    call parse_filename
+    cmp byte ptr [filename_valid], 1
+    jne path_bad_path
+    mov byte ptr [path_had_component], 1
+    cmp byte ptr [path_separator_seen], 1
+    jne path_normal_final
+    mov byte ptr [path_trailing_separator], 1
+path_normal_directory:
+    mov word ptr [path_scan_ptr], si
+    call path_current_cluster
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne path_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne path_corrupt
+    cmp byte ptr [file_found], 1
+    jne path_not_found
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jz path_not_found
+    mov ax, word ptr [di + 26]
+    cmp ax, 2
+    jb path_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja path_corrupt
+    mov word ptr [path_entry_cluster], ax
+    call path_push_directory
+    jc path_bad_path
+    mov si, word ptr [path_scan_ptr]
+    jmp path_scan_loop
+path_normal_final:
+    cmp byte ptr [path_mode], 1
+    je path_normal_directory
+    call path_current_cluster
+    mov word ptr [path_result_parent], ax
+    jmp path_resolve_done
+
+path_finish_directory:
+    cmp byte ptr [path_mode], 1
+    jne path_bad_path
+    call path_current_cluster
+    mov word ptr [path_result_cluster], ax
+    jmp path_resolve_done
+path_bad_path:
+    mov byte ptr [path_error], 1
+    jmp path_resolve_done
+path_not_found:
+    mov byte ptr [path_error], 2
+    jmp path_resolve_done
+path_disk_error:
+    mov byte ptr [path_error], 3
+    jmp path_resolve_done
+path_corrupt:
+    mov byte ptr [path_error], 4
+path_resolve_done:
+    pop di
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+path_current_cluster:
+    xor ax, ax
+    cmp byte ptr [path_work_depth], 0
+    je path_current_cluster_done
+    movzx bx, byte ptr [path_work_depth]
+    dec bx
+    shl bx, 1
+    mov ax, word ptr [path_work_clusters + bx]
+path_current_cluster_done:
+    ret
+
+path_push_directory:
+    mov al, byte ptr [path_work_depth]
+    cmp al, MAX_PATH_DEPTH
+    jae path_push_directory_full
+    movzx bx, al
+    mov dx, bx
+    shl bx, 1
+    mov ax, word ptr [path_entry_cluster]
+    mov word ptr [path_work_clusters + bx], ax
+    mov ax, dx
+    mov cx, 11
+    mul cx
+    mov bx, ax
+    mov di, OFFSET FLAT:path_work_names
+    add di, bx
+    mov si, OFFSET FLAT:filename_buf
+    mov cx, 11
+    cld
+    rep movsb
+    inc byte ptr [path_work_depth]
+    clc
+    ret
+path_push_directory_full:
+    stc
+    ret
+
+path_copy_cwd_to_work:
+    push ax
+    push cx
+    push si
+    push di
+    mov al, byte ptr [cwd_depth]
+    mov byte ptr [path_work_depth], al
+    mov si, OFFSET FLAT:cwd_clusters
+    mov di, OFFSET FLAT:path_work_clusters
+    mov cx, MAX_PATH_DEPTH * 2
+    cld
+    rep movsb
+    mov si, OFFSET FLAT:cwd_names
+    mov di, OFFSET FLAT:path_work_names
+    mov cx, MAX_PATH_DEPTH * 11
+    rep movsb
+    pop di
+    pop si
+    pop cx
+    pop ax
+    ret
+
+path_copy_work_to_cwd:
+    push ax
+    push cx
+    push si
+    push di
+    mov al, byte ptr [path_work_depth]
+    mov byte ptr [cwd_depth], al
+    mov si, OFFSET FLAT:path_work_clusters
+    mov di, OFFSET FLAT:cwd_clusters
+    mov cx, MAX_PATH_DEPTH * 2
+    cld
+    rep movsb
+    mov si, OFFSET FLAT:path_work_names
+    mov di, OFFSET FLAT:cwd_names
+    mov cx, MAX_PATH_DEPTH * 11
+    rep movsb
+    pop di
+    pop si
+    pop cx
+    pop ax
+    ret
+
+# Print A:\ followed by the components in path_work_names or cwd_names.
+print_work_path:
+    mov al, byte ptr [path_work_depth]
+    mov byte ptr [path_print_depth], al
+    mov si, OFFSET FLAT:path_work_names
+    jmp print_path_names
+print_cwd_path:
+    mov al, byte ptr [cwd_depth]
+    mov byte ptr [path_print_depth], al
+    mov si, OFFSET FLAT:cwd_names
+print_path_names:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    mov word ptr [path_print_names_ptr], si
+    mov al, 'A'
+    call putc
+    mov al, ':'
+    call putc
+    mov al, 0x5C
+    call putc
+    mov byte ptr [path_print_index], 0
+print_path_names_loop:
+    mov al, byte ptr [path_print_index]
+    cmp al, byte ptr [path_print_depth]
+    jae print_path_names_done
+    test al, al
+    jz print_path_names_component
+    mov al, 0x5C
+    call putc
+print_path_names_component:
+    movzx bx, byte ptr [path_print_index]
+    mov ax, bx
+    mov cx, 11
+    mul cx
+    mov si, word ptr [path_print_names_ptr]
+    add si, ax
+    call print_fat_name
+    inc byte ptr [path_print_index]
+    jmp print_path_names_loop
+print_path_names_done:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
     ret
 
 handle_file_usage:
@@ -527,37 +1104,411 @@ handle_file_corrupt:
     call puts
     ret
 
+handle_path_error:
+    cmp byte ptr [path_error], 1
+    je handle_bad_path
+    cmp byte ptr [path_error], 2
+    je handle_path_not_found
+    cmp byte ptr [path_error], 3
+    je handle_disk_error
+    jmp handle_file_corrupt
+handle_bad_path:
+    mov si, OFFSET FLAT:bad_path_message
+    call puts
+    ret
+handle_path_not_found:
+    mov si, OFFSET FLAT:path_not_found_message
+    call puts
+    ret
+handle_file_exists:
+    mov si, OFFSET FLAT:file_exists_message
+    call puts
+    ret
+handle_is_directory:
+handle_delete_is_directory:
+    mov si, OFFSET FLAT:not_a_file_message
+    call puts
+    ret
+handle_not_directory:
+    mov si, OFFSET FLAT:not_a_directory_message
+    call puts
+    ret
+handle_directory_not_empty:
+    mov si, OFFSET FLAT:directory_not_empty_message
+    call puts
+    ret
+handle_directory_is_current:
+    mov si, OFFSET FLAT:directory_current_message
+    call puts
+    ret
+handle_rename_different_directory:
+    mov si, OFFSET FLAT:rename_same_directory_message
+    call puts
+    ret
+handle_directory_reserve_error:
+    cmp byte ptr [dir_reserve_error], 1
+    je handle_directory_full
+    cmp byte ptr [dir_reserve_error], 2
+    je handle_disk_full
+    jmp handle_file_corrupt
+
 handle_dir:
     call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
+    mov si, OFFSET FLAT:input_buf
+    add si, 3
+    call skip_spaces
+    mov byte ptr [path_mode], 1
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov ax, word ptr [path_result_cluster]
+    mov word ptr [directory_list_cluster], ax
     mov si, OFFSET FLAT:dir_heading
     call puts
-    mov byte ptr [directory_count], 0
+    call print_work_path
+    call print_newline
+    mov word ptr [directory_count], 0
+    cmp word ptr [directory_list_cluster], 0
+    jne handle_dir_subdirectory
+
     mov di, OFFSET FLAT:root_buffer
     mov cx, FAT12_ROOT_ENTRIES
-handle_dir_loop:
+handle_dir_root_loop:
     cmp byte ptr [di], 0
     je handle_dir_done
     cmp byte ptr [di], 0xE5
-    je handle_dir_next
+    je handle_dir_root_next
+    cmp byte ptr [di], '.'
+    je handle_dir_root_next
     mov al, byte ptr [di + 11]
-    test al, 0x18
-    jnz handle_dir_next
-    mov word ptr [dir_entry_ptr], di
-    inc byte ptr [directory_count]
-    mov si, di
-    call print_fat_name
-    call print_newline
-handle_dir_next:
+    test al, 0x08
+    jnz handle_dir_root_next
+    inc word ptr [directory_count]
+    call print_directory_entry
+handle_dir_root_next:
     add di, 32
-    loop handle_dir_loop
+    loop handle_dir_root_loop
+    jmp handle_dir_done
+
+handle_dir_subdirectory:
+    mov ax, word ptr [directory_list_cluster]
+    cmp ax, 2
+    jb handle_file_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja handle_file_corrupt
+    mov word ptr [dir_scan_cluster], ax
+    mov word ptr [dir_scan_steps], FAT12_CLUSTER_COUNT
+handle_dir_sub_cluster:
+    mov ax, word ptr [dir_scan_cluster]
+    call directory_load_cluster
+    jc handle_disk_error
+    mov di, OFFSET FLAT:dir_buffer
+    mov cx, FAT12_DIR_ENTRIES_PER_CLUSTER
+handle_dir_sub_loop:
+    cmp byte ptr [di], 0
+    je handle_dir_done
+    cmp byte ptr [di], 0xE5
+    je handle_dir_sub_next
+    cmp byte ptr [di], '.'
+    je handle_dir_sub_next
+    mov al, byte ptr [di + 11]
+    test al, 0x08
+    jnz handle_dir_sub_next
+    inc word ptr [directory_count]
+    call print_directory_entry
+handle_dir_sub_next:
+    add di, 32
+    loop handle_dir_sub_loop
+    mov ax, word ptr [dir_scan_cluster]
+    call fat_get
+    cmp ax, FAT12_EOC_MIN
+    jae handle_dir_done
+    cmp ax, 2
+    jb handle_file_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja handle_file_corrupt
+    mov word ptr [dir_scan_cluster], ax
+    dec word ptr [dir_scan_steps]
+    jnz handle_dir_sub_cluster
+    jmp handle_file_corrupt
 handle_dir_done:
-    cmp byte ptr [directory_count], 0
+    cmp word ptr [directory_count], 0
     jne handle_dir_return
     mov si, OFFSET FLAT:dir_empty
     call puts
 handle_dir_return:
+    ret
+
+print_directory_entry:
+    push ax
+    mov si, di
+    call print_fat_name
+    test byte ptr [di + 11], 0x10
+    jz print_directory_entry_newline
+    mov si, OFFSET FLAT:dir_entry_suffix
+    call puts
+print_directory_entry_newline:
+    call print_newline
+    pop ax
+    ret
+
+handle_cd:
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    mov si, OFFSET FLAT:input_buf
+    add si, 2
+    call skip_spaces
+    mov byte ptr [path_mode], 1
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    call path_copy_work_to_cwd
+    mov si, OFFSET FLAT:current_directory_prefix
+    call puts
+    call print_cwd_path
+    call print_newline
+    ret
+
+handle_mkdir_md:
+    mov byte ptr [file_command_length], 2
+    jmp handle_mkdir_common
+handle_mkdir_mkdir:
+    mov byte ptr [file_command_length], 5
+handle_mkdir_common:
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    mov si, OFFSET FLAT:input_buf
+    xor bx, bx
+    mov bl, byte ptr [file_command_length]
+    add si, bx
+    call skip_spaces
+    cmp byte ptr [si], 0
+    je handle_directory_usage
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [dir_search_cluster], ax
+    mov word ptr [new_directory_parent], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [file_found], 1
+    je handle_file_exists
+    call directory_reserve_entry
+    jc handle_directory_reserve_error
+
+    call allocate_cluster
+    jc handle_disk_full
+    mov word ptr [new_directory_cluster], ax
+    mov di, OFFSET FLAT:io_buffer
+    xor ax, ax
+    mov cx, 256
+    cld
+    rep stosw
+
+    mov di, OFFSET FLAT:io_buffer
+    mov si, OFFSET FLAT:dot_name
+    mov cx, 11
+    rep movsb
+    mov byte ptr [io_buffer + 11], 0x10
+    mov word ptr [io_buffer + 16], 0x0021
+    mov word ptr [io_buffer + 24], 0x0021
+    mov ax, word ptr [new_directory_cluster]
+    mov word ptr [io_buffer + 26], ax
+
+    mov di, OFFSET FLAT:io_buffer + 32
+    mov si, OFFSET FLAT:dotdot_name
+    mov cx, 11
+    rep movsb
+    mov byte ptr [io_buffer + 43], 0x10
+    mov word ptr [io_buffer + 48], 0x0021
+    mov word ptr [io_buffer + 56], 0x0021
+    mov ax, word ptr [new_directory_parent]
+    mov word ptr [io_buffer + 58], ax
+
+    mov ax, word ptr [new_directory_cluster]
+    sub ax, 2
+    add ax, FAT12_DATA_LBA
+    call disk_write_lba
+    jc handle_mkdir_rollback
+
+    mov di, word ptr [file_entry_ptr]
+    mov cx, 32
+    xor ax, ax
+    cld
+    rep stosb
+    mov di, word ptr [file_entry_ptr]
+    mov si, OFFSET FLAT:filename_buf
+    mov cx, 11
+    rep movsb
+    mov di, word ptr [file_entry_ptr]
+    mov byte ptr [di + 11], 0x10
+    mov word ptr [di + 16], 0x0021
+    mov word ptr [di + 24], 0x0021
+    mov ax, word ptr [new_directory_cluster]
+    mov word ptr [di + 26], ax
+
+    call fs_sync_fat
+    jc handle_disk_error
+    call sync_entry_directory
+    jc handle_disk_error
+    mov si, OFFSET FLAT:directory_created_prefix
+    call puts
+    mov si, OFFSET FLAT:filename_buf
+    call print_fat_name
+    call print_newline
+    ret
+handle_mkdir_rollback:
+    mov ax, word ptr [new_directory_cluster]
+    call free_chain
+    jmp handle_disk_error
+
+handle_rmdir_rd:
+    mov byte ptr [file_command_length], 2
+    jmp handle_rmdir_common
+handle_rmdir_rmdir:
+    mov byte ptr [file_command_length], 5
+handle_rmdir_common:
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    mov si, OFFSET FLAT:input_buf
+    xor bx, bx
+    mov bl, byte ptr [file_command_length]
+    add si, bx
+    call skip_spaces
+    cmp byte ptr [si], 0
+    je handle_directory_usage
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [file_found], 1
+    jne handle_file_not_found
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jz handle_not_directory
+    mov ax, word ptr [di + 26]
+    cmp ax, 2
+    jb handle_file_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja handle_file_corrupt
+    mov word ptr [rd_target_cluster], ax
+    mov byte ptr [cwd_scan_index], 0
+handle_rmdir_check_cwd:
+    mov al, byte ptr [cwd_scan_index]
+    cmp al, byte ptr [cwd_depth]
+    jae handle_rmdir_check_empty
+    movzx bx, al
+    shl bx, 1
+    mov ax, word ptr [cwd_clusters + bx]
+    cmp ax, word ptr [rd_target_cluster]
+    je handle_directory_is_current
+    inc byte ptr [cwd_scan_index]
+    jmp handle_rmdir_check_cwd
+handle_rmdir_check_empty:
+    call directory_is_empty
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [dir_empty_result], 1
+    jne handle_directory_not_empty
+    mov ax, word ptr [rd_target_cluster]
+    call free_chain
+
+    # The emptiness scan uses dir_buffer, so reacquire the parent entry before
+    # marking it deleted (the parent may itself be a subdirectory).
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [file_found], 1
+    jne handle_file_not_found
+    mov di, word ptr [file_entry_ptr]
+    mov byte ptr [di], 0xE5
+    call fs_sync_fat
+    jc handle_disk_error
+    call sync_entry_directory
+    jc handle_disk_error
+    mov si, OFFSET FLAT:directory_removed_prefix
+    call puts
+    mov si, OFFSET FLAT:filename_buf
+    call print_fat_name
+    call print_newline
+    ret
+
+handle_directory_usage:
+    mov si, OFFSET FLAT:directory_usage
+    call puts
+    ret
+
+# Test the directory chain named by rd_target_cluster. Dot entries are ignored.
+directory_is_empty:
+    mov byte ptr [dir_error], 0
+    mov byte ptr [dir_corrupt], 0
+    mov byte ptr [dir_empty_result], 1
+    mov ax, word ptr [rd_target_cluster]
+    cmp ax, 2
+    jb directory_is_empty_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja directory_is_empty_corrupt
+    mov word ptr [dir_scan_cluster], ax
+    mov word ptr [dir_scan_steps], FAT12_CLUSTER_COUNT
+directory_is_empty_cluster:
+    mov ax, word ptr [dir_scan_cluster]
+    call directory_load_cluster
+    jc directory_is_empty_disk_error
+    mov di, OFFSET FLAT:dir_buffer
+    mov cx, FAT12_DIR_ENTRIES_PER_CLUSTER
+directory_is_empty_entry:
+    cmp byte ptr [di], 0
+    je directory_is_empty_done
+    cmp byte ptr [di], 0xE5
+    je directory_is_empty_next
+    cmp byte ptr [di], '.'
+    je directory_is_empty_next
+    cmp byte ptr [di + 11], 0x0F
+    je directory_is_empty_next
+    mov byte ptr [dir_empty_result], 0
+    ret
+directory_is_empty_next:
+    add di, 32
+    loop directory_is_empty_entry
+    mov ax, word ptr [dir_scan_cluster]
+    call fat_get
+    cmp ax, FAT12_EOC_MIN
+    jae directory_is_empty_done
+    cmp ax, 2
+    jb directory_is_empty_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja directory_is_empty_corrupt
+    mov word ptr [dir_scan_cluster], ax
+    dec word ptr [dir_scan_steps]
+    jnz directory_is_empty_cluster
+directory_is_empty_corrupt:
+    mov byte ptr [dir_corrupt], 1
+    ret
+directory_is_empty_disk_error:
+    mov byte ptr [dir_error], 1
+    ret
+directory_is_empty_done:
     ret
 
 handle_type:
@@ -569,12 +1520,28 @@ handle_type_common:
     call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
-    call parse_command_filename
-    cmp byte ptr [filename_valid], 1
-    jne handle_bad_filename
-    call find_file
+    mov si, OFFSET FLAT:input_raw_buf
+    call skip_spaces
+    xor bx, bx
+    mov bl, byte ptr [file_command_length]
+    add si, bx
+    call skip_spaces
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
     cmp byte ptr [file_found], 1
     jne handle_file_not_found
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jnz handle_is_directory
 
     mov di, word ptr [file_entry_ptr]
     mov ax, word ptr [di + 26]
@@ -663,13 +1630,39 @@ handle_write:
     call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
-    call parse_command_filename
-    cmp byte ptr [filename_valid], 1
-    jne handle_bad_filename
+    mov si, OFFSET FLAT:input_raw_buf
+    call skip_spaces
+    add si, 5
+    call skip_spaces
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
     mov word ptr [file_content_ptr], si
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [dir_search_cluster], ax
 
-    # The shell line is bounded to 127 characters, so a text file fits in one
-    # FAT cluster. Clear padding before copying the exact case-preserved text.
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [file_found], 1
+    je handle_write_existing
+    call directory_reserve_entry
+    jc handle_directory_reserve_error
+    mov word ptr [old_file_cluster], 0
+    jmp handle_write_allocate
+handle_write_existing:
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jnz handle_is_directory
+    mov ax, word ptr [di + 26]
+    mov word ptr [old_file_cluster], ax
+
+handle_write_allocate:
+    # Directory lookup may have used io_buffer, so stage the write payload only
+    # after the destination entry has been located and reserved.
     mov di, OFFSET FLAT:io_buffer
     mov cx, 512
     xor ax, ax
@@ -689,19 +1682,6 @@ handle_write_copy:
     inc word ptr [file_size]
     jmp handle_write_copy
 handle_write_copy_done:
-    call find_file
-    cmp byte ptr [file_found], 1
-    je handle_write_existing
-    cmp word ptr [file_entry_ptr], 0
-    je handle_directory_full
-    mov word ptr [old_file_cluster], 0
-    jmp handle_write_allocate
-handle_write_existing:
-    mov di, word ptr [file_entry_ptr]
-    mov ax, word ptr [di + 26]
-    mov word ptr [old_file_cluster], ax
-
-handle_write_allocate:
     mov word ptr [file_cluster], 0
     cmp word ptr [file_size], 0
     je handle_write_update_entry
@@ -741,7 +1721,7 @@ handle_write_update_entry:
 
     call fs_sync_fat
     jc handle_disk_error
-    call fs_sync_root
+    call sync_entry_directory
     jc handle_disk_error
     mov si, OFFSET FLAT:file_saved_prefix
     call puts
@@ -760,20 +1740,33 @@ handle_delete:
     call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
-    call parse_command_filename
-    cmp byte ptr [filename_valid], 1
-    jne handle_bad_filename
-    call find_file
+    mov si, OFFSET FLAT:input_raw_buf
+    call skip_spaces
+    add si, 3
+    call skip_spaces
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
     cmp byte ptr [file_found], 1
     jne handle_file_not_found
     mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jnz handle_delete_is_directory
     mov ax, word ptr [di + 26]
     call free_chain
     mov di, word ptr [file_entry_ptr]
     mov byte ptr [di], 0xE5
     call fs_sync_fat
     jc handle_disk_error
-    call fs_sync_root
+    call sync_entry_directory
     jc handle_disk_error
     mov si, OFFSET FLAT:file_deleted_prefix
     call puts
@@ -782,17 +1775,394 @@ handle_delete:
     call print_newline
     ret
 
+handle_copy:
+    mov byte ptr [file_command_length], 4
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    mov si, OFFSET FLAT:input_buf
+    add si, 4
+    call skip_spaces
+    cmp byte ptr [si], 0
+    je handle_two_path_usage
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov word ptr [copy_dest_input_ptr], si
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [copy_src_parent], ax
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [file_found], 1
+    jne handle_file_not_found
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jnz handle_is_directory
+    mov ax, word ptr [di + 26]
+    mov word ptr [copy_src_cluster], ax
+    mov ax, word ptr [di + 28]
+    mov word ptr [copy_src_size_low], ax
+    mov ax, word ptr [di + 30]
+    mov word ptr [copy_src_size_high], ax
+    mov si, OFFSET FLAT:filename_buf
+    mov di, OFFSET FLAT:copy_src_name
+    mov cx, 11
+    cld
+    rep movsb
+
+    mov si, word ptr [copy_dest_input_ptr]
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    je handle_copy_destination_file_path
+    cmp byte ptr [path_trailing_separator], 1
+    jne handle_path_error
+    mov si, word ptr [copy_dest_input_ptr]
+    mov byte ptr [path_mode], 1
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov ax, word ptr [path_result_cluster]
+    mov word ptr [copy_dest_parent], ax
+    mov si, OFFSET FLAT:copy_src_name
+    mov di, OFFSET FLAT:filename_buf
+    mov cx, 11
+    rep movsb
+    jmp handle_copy_find_destination
+handle_copy_destination_file_path:
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [copy_dest_parent], ax
+handle_copy_find_destination:
+    mov ax, word ptr [copy_dest_parent]
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [file_found], 1
+    jne handle_copy_destination_missing
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jz handle_copy_destination_file
+    mov ax, word ptr [di + 26]
+    cmp ax, 2
+    jb handle_file_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja handle_file_corrupt
+    mov word ptr [copy_dest_parent], ax
+    mov si, OFFSET FLAT:copy_src_name
+    mov di, OFFSET FLAT:filename_buf
+    mov cx, 11
+    rep movsb
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [file_found], 1
+    je handle_copy_destination_file
+    jmp handle_copy_destination_missing
+handle_copy_destination_file:
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jnz handle_is_directory
+    mov ax, word ptr [copy_dest_parent]
+    cmp ax, word ptr [copy_src_parent]
+    jne handle_copy_save_existing
+    mov si, OFFSET FLAT:filename_buf
+    mov di, OFFSET FLAT:copy_src_name
+    mov cx, 11
+    repe cmpsb
+    je handle_copy_same_file
+handle_copy_save_existing:
+    mov di, word ptr [file_entry_ptr]
+    mov ax, word ptr [di + 26]
+    mov word ptr [copy_old_dest_cluster], ax
+    mov byte ptr [copy_dest_exists], 1
+    jmp handle_copy_begin
+handle_copy_destination_missing:
+    mov word ptr [copy_old_dest_cluster], 0
+    mov byte ptr [copy_dest_exists], 0
+    call directory_reserve_entry
+    jc handle_directory_reserve_error
+handle_copy_begin:
+    mov byte ptr [copy_error], 0
+    call copy_file_chain
+    cmp byte ptr [copy_error], 0
+    jne handle_copy_chain_error
+    mov ax, word ptr [copy_old_dest_cluster]
+    call free_chain
+
+    mov ax, word ptr [copy_new_first]
+    mov word ptr [file_cluster], ax
+    mov di, word ptr [file_entry_ptr]
+    mov cx, 32
+    xor ax, ax
+    cld
+    rep stosb
+    mov di, word ptr [file_entry_ptr]
+    mov si, OFFSET FLAT:filename_buf
+    mov cx, 11
+    rep movsb
+    mov di, word ptr [file_entry_ptr]
+    mov byte ptr [di + 11], 0x20
+    mov word ptr [di + 16], 0x0021
+    mov word ptr [di + 24], 0x0021
+    mov ax, word ptr [file_cluster]
+    mov word ptr [di + 26], ax
+    mov ax, word ptr [copy_src_size_low]
+    mov word ptr [di + 28], ax
+    mov ax, word ptr [copy_src_size_high]
+    mov word ptr [di + 30], ax
+
+    call fs_sync_fat
+    jc handle_disk_error
+    call sync_entry_directory
+    jc handle_disk_error
+    mov si, OFFSET FLAT:file_copied_prefix
+    call puts
+    mov si, OFFSET FLAT:filename_buf
+    call print_fat_name
+    call print_newline
+    ret
+handle_copy_same_file:
+    mov si, OFFSET FLAT:copy_same_file_message
+    call puts
+    ret
+handle_copy_chain_error:
+    mov ax, word ptr [copy_new_first]
+    call free_chain
+    cmp byte ptr [copy_error], 1
+    je handle_disk_error
+    cmp byte ptr [copy_error], 2
+    je handle_disk_full
+    jmp handle_file_corrupt
+
+# Allocate a distinct chain and duplicate every source data sector.
+copy_file_chain:
+    mov word ptr [copy_new_first], 0
+    mov word ptr [copy_new_prev], 0
+    mov ax, word ptr [copy_src_size_low]
+    mov word ptr [copy_remaining_low], ax
+    mov ax, word ptr [copy_src_size_high]
+    mov word ptr [copy_remaining_high], ax
+    mov word ptr [copy_chain_steps], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [copy_remaining_low]
+    or ax, word ptr [copy_remaining_high]
+    jz copy_file_chain_done
+copy_file_chain_cluster:
+    cmp word ptr [copy_chain_steps], 0
+    je copy_file_chain_corrupt
+    mov ax, word ptr [copy_src_cluster]
+    cmp ax, 2
+    jb copy_file_chain_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja copy_file_chain_corrupt
+    call allocate_cluster
+    jc copy_file_chain_full
+    mov word ptr [copy_new_cluster], ax
+    cmp word ptr [copy_new_first], 0
+    jne copy_file_chain_link
+    mov word ptr [copy_new_first], ax
+    jmp copy_file_chain_read
+copy_file_chain_link:
+    mov ax, word ptr [copy_new_prev]
+    mov dx, word ptr [copy_new_cluster]
+    call fat_set
+copy_file_chain_read:
+    mov ax, word ptr [copy_src_cluster]
+    sub ax, 2
+    add ax, FAT12_DATA_LBA
+    call disk_read_lba
+    jc copy_file_chain_disk_error
+    mov ax, word ptr [copy_new_cluster]
+    sub ax, 2
+    add ax, FAT12_DATA_LBA
+    call disk_write_lba
+    jc copy_file_chain_disk_error
+    mov ax, word ptr [copy_remaining_high]
+    test ax, ax
+    jnz copy_file_chain_more
+    cmp word ptr [copy_remaining_low], 512
+    jbe copy_file_chain_done
+copy_file_chain_more:
+    mov ax, word ptr [copy_remaining_low]
+    sub ax, 512
+    mov word ptr [copy_remaining_low], ax
+    mov ax, word ptr [copy_remaining_high]
+    sbb ax, 0
+    mov word ptr [copy_remaining_high], ax
+    mov ax, word ptr [copy_src_cluster]
+    call fat_get
+    cmp ax, FAT12_EOC_MIN
+    jae copy_file_chain_corrupt
+    cmp ax, 2
+    jb copy_file_chain_corrupt
+    cmp ax, FAT12_MAX_CLUSTER
+    ja copy_file_chain_corrupt
+    mov word ptr [copy_src_cluster], ax
+    mov ax, word ptr [copy_new_cluster]
+    mov word ptr [copy_new_prev], ax
+    dec word ptr [copy_chain_steps]
+    jmp copy_file_chain_cluster
+copy_file_chain_done:
+    mov byte ptr [copy_error], 0
+    ret
+copy_file_chain_disk_error:
+    mov byte ptr [copy_error], 1
+    ret
+copy_file_chain_full:
+    mov byte ptr [copy_error], 2
+    ret
+copy_file_chain_corrupt:
+    mov byte ptr [copy_error], 3
+    ret
+
+handle_ren:
+    mov byte ptr [file_command_length], 3
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    mov si, OFFSET FLAT:input_buf
+    add si, 3
+    call skip_spaces
+    cmp byte ptr [si], 0
+    je handle_two_path_usage
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov word ptr [rename_dest_input_ptr], si
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [rename_source_parent], ax
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [file_found], 1
+    jne handle_file_not_found
+    mov si, OFFSET FLAT:filename_buf
+    mov di, OFFSET FLAT:rename_source_name
+    mov cx, 11
+    cld
+    rep movsb
+
+    mov si, word ptr [rename_dest_input_ptr]
+handle_ren_check_destination_path:
+    mov al, byte ptr [si]
+    test al, al
+    jz handle_ren_short_destination
+    cmp al, ' '
+    je handle_ren_short_destination
+    cmp al, '/'
+    je handle_ren_full_destination
+    cmp al, 0x5C
+    je handle_ren_full_destination
+    cmp al, ':'
+    je handle_ren_full_destination
+    inc si
+    jmp handle_ren_check_destination_path
+handle_ren_short_destination:
+    mov si, word ptr [rename_dest_input_ptr]
+    call parse_filename
+    cmp byte ptr [filename_valid], 1
+    jne handle_bad_path
+    mov ax, word ptr [rename_source_parent]
+    mov word ptr [path_result_parent], ax
+    jmp handle_ren_destination_ready
+handle_ren_full_destination:
+    mov si, word ptr [rename_dest_input_ptr]
+    mov byte ptr [path_mode], 0
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne handle_path_error
+    mov ax, word ptr [path_result_parent]
+    cmp ax, word ptr [rename_source_parent]
+    jne handle_rename_different_directory
+handle_ren_destination_ready:
+    mov si, OFFSET FLAT:filename_buf
+    mov di, OFFSET FLAT:rename_dest_name
+    mov cx, 11
+    rep movsb
+    mov si, OFFSET FLAT:rename_source_name
+    mov di, OFFSET FLAT:rename_dest_name
+    mov cx, 11
+    repe cmpsb
+    je handle_ren_same_name
+
+    mov ax, word ptr [rename_source_parent]
+    mov word ptr [dir_search_cluster], ax
+    mov si, OFFSET FLAT:rename_dest_name
+    mov di, OFFSET FLAT:filename_buf
+    mov cx, 11
+    rep movsb
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
+    cmp byte ptr [file_found], 1
+    je handle_file_exists
+
+    mov si, OFFSET FLAT:rename_source_name
+    mov di, OFFSET FLAT:filename_buf
+    mov cx, 11
+    rep movsb
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [file_found], 1
+    jne handle_file_not_found
+    mov di, word ptr [file_entry_ptr]
+    mov si, OFFSET FLAT:rename_dest_name
+    mov cx, 11
+    rep movsb
+    call sync_entry_directory
+    jc handle_disk_error
+    mov si, OFFSET FLAT:file_renamed_prefix
+    call puts
+    mov si, OFFSET FLAT:rename_dest_name
+    call print_fat_name
+    call print_newline
+    ret
+handle_ren_same_name:
+    mov si, OFFSET FLAT:rename_same_name_message
+    call puts
+    ret
+
+handle_two_path_usage:
+    mov si, OFFSET FLAT:two_path_usage
+    call puts
+    ret
+
 # Load a DOS-style COM image into its own 64 KiB segment and transfer control.
 # Dispatch has already parsed filename_buf and saved the optional command tail.
 handle_com:
     call fs_init
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
-    call find_file
+    mov ax, word ptr [path_result_parent]
+    mov word ptr [dir_search_cluster], ax
+    call find_entry
+    cmp byte ptr [dir_error], 0
+    jne handle_disk_error
+    cmp byte ptr [dir_corrupt], 0
+    jne handle_file_corrupt
     cmp byte ptr [file_found], 1
     jne handle_file_not_found
 
     mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jnz handle_is_directory
     mov ax, word ptr [di + 26]
     mov word ptr [file_cluster], ax
     mov ax, word ptr [di + 28]
