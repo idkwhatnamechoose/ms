@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise the MYSCREEN FAT12 shell in a small BIOS-backed x86 emulator."""
+"""Exercise MYSCREEN FAT12 volumes and boot/install paths in Unicorn."""
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
-import subprocess
 
 from unicorn import UC_ARCH_X86, UC_HOOK_INTR, UC_MODE_16, Uc
 from unicorn.x86_const import (
@@ -20,30 +20,71 @@ from unicorn.x86_const import (
     UC_X86_REG_DS,
     UC_X86_REG_EFLAGS,
     UC_X86_REG_ES,
+    UC_X86_REG_SI,
     UC_X86_REG_SP,
     UC_X86_REG_SS,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 SECTOR_SIZE = 512
-FAT1_LBA = 65
-FAT2_LBA = 74
-ROOT_LBA = 83
-DATA_LBA = 97
-IMAGE_SIZE = 1_474_560
+BOOT_RESERVED_SECTORS = 65
+BOOT_KERNEL_SECTORS = 64
+ROOT_ENTRIES = 224
+VOLUMES = {
+    "A": {
+        "bios_drive": 0x00,
+        "total_sectors": 2880,
+        "sectors_per_cluster": 1,
+        "fat1_lba": 65,
+        "fat2_lba": 74,
+        "fat_sectors": 9,
+        "root_lba": 83,
+        "root_sectors": 14,
+        "data_lba": 97,
+        "cluster_count": 2783,
+        "max_cluster": 2784,
+        "media": 0xF0,
+        "image_size": 1_474_560,
+    },
+    "C": {
+        "bios_drive": 0x80,
+        "total_sectors": 8192,
+        "sectors_per_cluster": 2,
+        "fat1_lba": 65,
+        "fat2_lba": 77,
+        "fat_sectors": 12,
+        "root_lba": 89,
+        "root_sectors": 14,
+        "data_lba": 103,
+        "cluster_count": 4044,
+        "max_cluster": 4045,
+        "media": 0xF8,
+        "image_size": 4_194_304,
+    },
+}
 
 
-def fat12_entry(fat: bytes, cluster: int) -> int:
+def fat12_entry(fat: bytes | bytearray, cluster: int) -> int:
     offset = cluster + cluster // 2
     packed = int.from_bytes(fat[offset : offset + 2], "little")
     return (packed >> 4) & 0x0FFF if cluster & 1 else packed & 0x0FFF
 
 
-def root_entries(image: bytes) -> list[bytes]:
-    root = image[ROOT_LBA * SECTOR_SIZE : DATA_LBA * SECTOR_SIZE]
+def volume_fat(image: bytes | bytearray, volume: str, copy: int = 1) -> bytes:
+    layout = VOLUMES[volume]
+    start = layout[f"fat{copy}_lba"] * SECTOR_SIZE
+    length = layout["fat_sectors"] * SECTOR_SIZE
+    return bytes(image[start : start + length])
+
+
+def root_entries(image: bytes | bytearray, volume: str) -> list[bytes]:
+    layout = VOLUMES[volume]
+    start = layout["root_lba"] * SECTOR_SIZE
+    end = start + layout["root_sectors"] * SECTOR_SIZE
+    root = image[start:end]
     entries = []
-    for offset in range(0, 224 * 32, 32):
-        entry = root[offset : offset + 32]
+    for offset in range(0, ROOT_ENTRIES * 32, 32):
+        entry = bytes(root[offset : offset + 32])
         if entry[0] == 0:
             break
         if entry[0] != 0xE5 and not (entry[11] & 0x08):
@@ -51,20 +92,30 @@ def root_entries(image: bytes) -> list[bytes]:
     return entries
 
 
-def directory_entries(image: bytes, fat: bytes, first_cluster: int) -> list[bytes]:
+def cluster_lba(volume: str, cluster: int) -> int:
+    layout = VOLUMES[volume]
+    return layout["data_lba"] + (cluster - 2) * layout["sectors_per_cluster"]
+
+
+def directory_entries(
+    image: bytes | bytearray, fat: bytes, first_cluster: int, volume: str
+) -> list[bytes]:
+    layout = VOLUMES[volume]
     entries: list[bytes] = []
     cluster = first_cluster
     visited: set[int] = set()
-    while 2 <= cluster <= 2784 and cluster not in visited:
+    while 2 <= cluster <= layout["max_cluster"] and cluster not in visited:
         visited.add(cluster)
-        start = (DATA_LBA + cluster - 2) * SECTOR_SIZE
-        block = image[start : start + SECTOR_SIZE]
-        for offset in range(0, SECTOR_SIZE, 32):
-            entry = block[offset : offset + 32]
+        start = cluster_lba(volume, cluster) * SECTOR_SIZE
+        length = layout["sectors_per_cluster"] * SECTOR_SIZE
+        block = image[start : start + length]
+        for offset in range(0, length, 32):
+            entry = bytes(block[offset : offset + 32])
             if entry[0] == 0:
                 return entries
-            if entry[0] != 0xE5 and entry[0] != ord(".") and not (entry[11] & 0x08):
-                entries.append(entry)
+            if entry[0] in (0xE5, ord(".")) or (entry[11] & 0x08):
+                continue
+            entries.append(entry)
         cluster = fat12_entry(fat, cluster)
         if cluster >= 0x0FF8:
             return entries
@@ -78,21 +129,42 @@ def find_entry(entries: list[bytes], short_name: bytes) -> bytes:
     raise AssertionError(f"FAT12 entry not found: {short_name!r}")
 
 
-def read_file(image: bytes, fat: bytes, entry: bytes) -> bytes:
+def read_file(image: bytes | bytearray, fat: bytes, entry: bytes, volume: str) -> bytes:
+    layout = VOLUMES[volume]
     size = int.from_bytes(entry[28:32], "little")
     cluster = int.from_bytes(entry[26:28], "little")
+    cluster_bytes = layout["sectors_per_cluster"] * SECTOR_SIZE
     output = bytearray()
     visited: set[int] = set()
-    while size and 2 <= cluster <= 2784 and cluster not in visited:
+    while size and 2 <= cluster <= layout["max_cluster"] and cluster not in visited:
         visited.add(cluster)
-        start = (DATA_LBA + cluster - 2) * SECTOR_SIZE
-        output.extend(image[start : start + SECTOR_SIZE])
+        start = cluster_lba(volume, cluster) * SECTOR_SIZE
+        output.extend(image[start : start + cluster_bytes])
         cluster = fat12_entry(fat, cluster)
         if cluster >= 0x0FF8:
             break
     if len(output) < size:
         raise AssertionError("file's FAT12 chain is shorter than its directory size")
     return bytes(output[:size])
+
+
+def build_image(
+    output: Path,
+    volume: str,
+    programs: list[Path],
+) -> None:
+    command = [
+        sys.executable,
+        str(ROOT / "tools" / "mkimage.py"),
+        str(ROOT / "build" / "boot.bin"),
+        str(ROOT / "build" / "kernel.bin"),
+        str(output),
+        "--volume",
+        volume,
+    ]
+    for program in programs:
+        command.extend(("--program", str(program)))
+    subprocess.run(command, check=True, cwd=ROOT, capture_output=True, text=True)
 
 
 def screen_text(uc: Uc) -> str:
@@ -104,55 +176,122 @@ def screen_text(uc: Uc) -> str:
     return "\n".join(lines)
 
 
-def run_shell(image_path: Path, kernel: bytes, commands: list[str]) -> str:
-    image = bytearray(image_path.read_bytes())
-    if len(image) != IMAGE_SIZE:
-        raise AssertionError(f"unexpected floppy image size: {len(image)}")
+def run_shell(
+    floppy_path: Path,
+    kernel: bytes,
+    commands: list[str],
+    *,
+    hard_disk_path: Path | None = None,
+    boot_drive: int = 0x00,
+    boot: bool = False,
+) -> tuple[str, dict[str, int]]:
+    paths = {0x00: floppy_path}
+    if hard_disk_path is not None:
+        paths[0x80] = hard_disk_path
+    disks = {drive: bytearray(path.read_bytes()) for drive, path in paths.items()}
+    for drive, image in disks.items():
+        expected = VOLUMES["A" if drive == 0 else "C"]["image_size"]
+        if len(image) != expected:
+            raise AssertionError(f"unexpected disk size for BIOS drive {drive:#x}: {len(image)}")
+    if boot_drive not in disks:
+        raise AssertionError(f"requested boot drive {boot_drive:#x} is not attached")
 
     uc = Uc(UC_ARCH_X86, UC_MODE_16)
     uc.mem_map(0, 0x110000)
-    uc.mem_write(0x8000, kernel)
     uc.mem_write(0xB8000, b"\0" * 4000)
+    if boot:
+        uc.mem_write(0x7C00, bytes(disks[boot_drive][:SECTOR_SIZE]))
+        start_address = 0x7C00
+    else:
+        uc.mem_write(0x8000, kernel)
+        start_address = 0x8000
     uc.reg_write(UC_X86_REG_CS, 0)
     uc.reg_write(UC_X86_REG_DS, 0)
     uc.reg_write(UC_X86_REG_ES, 0)
     uc.reg_write(UC_X86_REG_SS, 0)
     uc.reg_write(UC_X86_REG_SP, 0x7000)
     uc.reg_write(UC_X86_REG_EFLAGS, 0x0202)
-    uc.reg_write(UC_X86_REG_DL, 0)
+    uc.reg_write(UC_X86_REG_DL, boot_drive)
 
     keys = [ord(character) for command in commands for character in command + "\r"]
+    stats = {"chs_reads": 0, "chs_writes": 0, "edd_reads": 0, "edd_writes": 0}
+
+    def set_carry(machine: Uc, enabled: bool) -> None:
+        flags = machine.reg_read(UC_X86_REG_EFLAGS)
+        machine.reg_write(UC_X86_REG_EFLAGS, flags | 1 if enabled else flags & ~1)
+
+    def transfer(
+        machine: Uc,
+        drive: int,
+        lba: int,
+        count: int,
+        address: int,
+        write: bool,
+        extended: bool,
+    ) -> bool:
+        disk = disks.get(drive)
+        start = lba * SECTOR_SIZE
+        length = count * SECTOR_SIZE
+        if disk is None or count <= 0 or start < 0 or start + length > len(disk):
+            return False
+        if extended:
+            stats["edd_writes" if write else "edd_reads"] += 1
+        else:
+            stats["chs_writes" if write else "chs_reads"] += 1
+        if write:
+            disk[start : start + length] = machine.mem_read(address, length)
+        else:
+            machine.mem_write(address, bytes(disk[start : start + length]))
+        return True
 
     def interrupt(machine: Uc, number: int, _user_data: object) -> None:
         flags = machine.reg_read(UC_X86_REG_EFLAGS)
         if number == 0x13:
             ax = machine.reg_read(UC_X86_REG_AX)
             function = (ax >> 8) & 0xFF
+            drive = machine.reg_read(UC_X86_REG_DL) & 0xFF
+            if function == 0:
+                set_carry(machine, drive not in disks)
+                return
             if function in (0x02, 0x03):
                 cylinder = machine.reg_read(UC_X86_REG_CH) & 0xFF
-                sector = machine.reg_read(UC_X86_REG_CL) & 0x3F
+                sector_reg = machine.reg_read(UC_X86_REG_CL) & 0xFF
+                cylinder |= (sector_reg & 0xC0) << 2
+                sector = sector_reg & 0x3F
                 head = machine.reg_read(UC_X86_REG_DH) & 0xFF
-                drive = machine.reg_read(UC_X86_REG_DL) & 0xFF
                 if drive != 0 or sector == 0:
-                    raise AssertionError("kernel requested an unsupported BIOS drive/sector")
+                    set_carry(machine, True)
+                    return
                 lba = (cylinder * 2 + head) * 18 + sector - 1
                 count = ax & 0xFF
-                start = lba * SECTOR_SIZE
-                length = count * SECTOR_SIZE
-                if start + length > len(image):
-                    raise AssertionError(f"BIOS disk transfer is out of range: LBA {lba}")
-                address = (machine.reg_read(UC_X86_REG_ES) & 0xFFFF) * 16
+                address = ((machine.reg_read(UC_X86_REG_ES) & 0xFFFF) << 4)
                 address += machine.reg_read(UC_X86_REG_BX) & 0xFFFF
-                if function == 0x02:
-                    machine.mem_write(address, bytes(image[start : start + length]))
-                else:
-                    image[start : start + length] = machine.mem_read(address, length)
-            elif function != 0:
-                raise AssertionError(f"unsupported INT 13h function {function:#x}")
-            machine.reg_write(UC_X86_REG_EFLAGS, flags & ~1)
-        elif number == 0x16:
+                success = transfer(machine, drive, lba, count, address, function == 0x03, False)
+                set_carry(machine, not success)
+                return
+            if function in (0x42, 0x43):
+                if drive != 0x80:
+                    set_carry(machine, True)
+                    return
+                packet_address = ((machine.reg_read(UC_X86_REG_DS) & 0xFFFF) << 4)
+                packet_address += machine.reg_read(UC_X86_REG_SI) & 0xFFFF
+                packet = bytes(machine.mem_read(packet_address, 16))
+                count = int.from_bytes(packet[2:4], "little")
+                offset = int.from_bytes(packet[4:6], "little")
+                segment = int.from_bytes(packet[6:8], "little")
+                lba = int.from_bytes(packet[8:16], "little")
+                address = (segment << 4) + offset
+                success = transfer(machine, drive, lba, count, address, function == 0x43, True)
+                set_carry(machine, not success)
+                return
+            set_carry(machine, True)
+            return
+        if number == 0x16:
             if keys:
-                machine.reg_write(UC_X86_REG_AX, machine.reg_read(UC_X86_REG_AX) & 0xFF00 | keys.pop(0))
+                machine.reg_write(
+                    UC_X86_REG_AX,
+                    machine.reg_read(UC_X86_REG_AX) & 0xFF00 | keys.pop(0),
+                )
             else:
                 machine.emu_stop()
         elif number == 0x10:
@@ -166,147 +305,361 @@ def run_shell(image_path: Path, kernel: bytes, commands: list[str]) -> str:
             raise AssertionError(f"unexpected BIOS interrupt {number:#x}")
 
     uc.hook_add(UC_HOOK_INTR, interrupt)
-    uc.emu_start(0x8000, 0x100000, count=100_000_000)
+    uc.emu_start(start_address, 0x100000, count=500_000_000)
     if keys:
         raise AssertionError(f"shell did not consume all keyboard input ({len(keys)} keys remain)")
-    image_path.write_bytes(image)
-    return screen_text(uc)
+    for drive, path in paths.items():
+        path.write_bytes(disks[drive])
+    return screen_text(uc), stats
+
+
+def assert_fats_synced(image: bytes | bytearray, volume: str) -> bytes:
+    fat1 = volume_fat(image, volume, 1)
+    fat2 = volume_fat(image, volume, 2)
+    if fat1 != fat2:
+        raise AssertionError(f"FAT copies are not synchronized on {volume}:")
+    return fat1
+
+
+def test_floppy_filesystem(kernel: bytes, hello: Path, big_program: Path, temp: Path) -> None:
+    image_path = temp / "filesystem-a.img"
+    build_image(image_path, "A", [hello, big_program])
+    big_payload = big_program.read_bytes()
+
+    commands = [
+        "MD WORK",
+        "MD WORK\\SUB",
+        "WRITE WORK\\NOTE.TXT Keep Mixed Case",
+        "COPY WORK\\NOTE.TXT WORK\\SUB",
+        "REN WORK\\NOTE.TXT RENAMED.TXT",
+        "WRITE WORK\\BIG.BIN stale-data",
+        "COPY BIG.COM WORK\\BIG.BIN",
+        "MD MANY",
+        *[f"WRITE MANY\\F{index:02d}.TXT entry-{index}" for index in range(15)],
+        "DEL MANY\\F00.TXT",
+        "WRITE MANY\\NEW.TXT reused-slot",
+        "DIR A:/WORK",
+    ]
+    screen, _ = run_shell(image_path, kernel, commands)
+    for expected in ("Directory of A:\\WORK", "SUB  <DIR>", "RENAMED.TXT", "BIG.BIN"):
+        if expected not in screen:
+            raise AssertionError(f"A: shell output is missing {expected!r}:\n{screen}")
+
+    image = image_path.read_bytes()
+    fat = assert_fats_synced(image, "A")
+    root = root_entries(image, "A")
+    work = find_entry(root, b"WORK       ")
+    many = find_entry(root, b"MANY       ")
+    if not (work[11] & 0x10) or not (many[11] & 0x10):
+        raise AssertionError("MD did not create A: directory entries")
+
+    work_cluster = int.from_bytes(work[26:28], "little")
+    work_files = directory_entries(image, fat, work_cluster, "A")
+    sub = find_entry(work_files, b"SUB        ")
+    renamed = find_entry(work_files, b"RENAMED TXT")
+    copied_big = find_entry(work_files, b"BIG     BIN")
+    if not (sub[11] & 0x10):
+        raise AssertionError("nested A: directory did not retain its directory attribute")
+    if read_file(image, fat, renamed, "A") != b"Keep Mixed Case":
+        raise AssertionError("A: WRITE/REN did not preserve the file payload")
+    if read_file(image, fat, copied_big, "A") != big_payload:
+        raise AssertionError("A: COPY did not duplicate the complete file")
+
+    sub_cluster = int.from_bytes(sub[26:28], "little")
+    sub_files = directory_entries(image, fat, sub_cluster, "A")
+    if read_file(image, fat, find_entry(sub_files, b"NOTE    TXT"), "A") != b"Keep Mixed Case":
+        raise AssertionError("A: COPY to a directory did not preserve the source file")
+
+    many_cluster = int.from_bytes(many[26:28], "little")
+    many_chain = []
+    cluster = many_cluster
+    while 2 <= cluster <= VOLUMES["A"]["max_cluster"] and cluster not in many_chain:
+        many_chain.append(cluster)
+        cluster = fat12_entry(fat, cluster)
+        if cluster >= 0x0FF8:
+            break
+    if len(many_chain) < 2:
+        raise AssertionError("A: subdirectory did not grow after its first cluster filled")
+    many_files = directory_entries(image, fat, many_cluster, "A")
+    names = {entry[:11] for entry in many_files}
+    if b"F00     TXT" in names or b"NEW     TXT" not in names:
+        raise AssertionError("A: deleted directory slots were not reused correctly")
+    if read_file(image, fat, find_entry(many_files, b"NEW     TXT"), "A") != b"reused-slot":
+        raise AssertionError("A: reused directory slot contains the wrong file")
+
+    current_screen, _ = run_shell(
+        image_path,
+        kernel,
+        [
+            "CD A:\\WORK\\SUB",
+            "CD A:",
+            "TYPE NOTE.TXT",
+            "CD ..",
+            "CD SUB",
+            "RD A:\\WORK",
+        ],
+    )
+    for expected in (
+        "Current directory: A:\\WORK\\SUB",
+        "Keep Mixed Case",
+        "Cannot remove the current directory",
+    ):
+        if expected not in current_screen:
+            raise AssertionError(f"A: CD/TYPE/RD output is missing {expected!r}:\n{current_screen}")
+
+    cleanup_screen, _ = run_shell(
+        image_path,
+        kernel,
+        [
+            "CD ..",
+            "CD ..",
+            "DIR A:/WORK",
+            "RD A:\\WORK\\SUB",
+            "DEL A:\\WORK\\SUB/NOTE.TXT",
+            "RD A:\\WORK\\SUB",
+            "DEL A:\\WORK\\RENAMED.TXT",
+            "DEL A:\\WORK\\BIG.BIN",
+            "RD A:\\WORK",
+            "MKDIR TEMP",
+            "RMDIR TEMP",
+            "CD A:",
+            "DIR",
+        ],
+    )
+    if "Directory is not empty." not in cleanup_screen:
+        raise AssertionError(f"A: RD did not reject a non-empty directory:\n{cleanup_screen}")
+    final_root_names = {entry[:11] for entry in root_entries(image_path.read_bytes(), "A")}
+    if b"WORK       " in final_root_names or b"TEMP       " in final_root_names:
+        raise AssertionError("A: RD/RMDIR failed to remove empty directories")
+
+    boot_screen, boot_stats = run_shell(image_path, kernel, ["DIR"], boot=True)
+    if "Directory of A:\\" not in boot_screen or boot_stats["chs_reads"] == 0:
+        raise AssertionError(f"A: BIOS CHS boot test failed:\n{boot_screen}")
+
+
+def test_hard_disk_filesystem(
+    kernel: bytes, hello: Path, big_program: Path, floppy_path: Path, temp: Path
+) -> None:
+    hard_disk_path = temp / "filesystem-c.img"
+    build_image(hard_disk_path, "C", [hello, big_program])
+    big_payload = big_program.read_bytes()
+
+    screen, stats = run_shell(
+        floppy_path,
+        kernel,
+        [
+            "C:",
+            "WRITE C:\\ROOT.TXT Root data survives on C",
+            "MD C:\\WORK",
+            "MD C:\\WORK\\SUB",
+            "WRITE C:\\WORK\\NOTE.TXT C drive mixed data",
+            "COPY C:\\BIG.COM C:\\WORK",
+            "REN C:\\WORK\\NOTE.TXT C:\\WORK\\RENAMED.TXT",
+            "CD C:\\WORK",
+            "TYPE RENAMED.TXT",
+            "DIR C:/WORK",
+        ],
+        hard_disk_path=hard_disk_path,
+    )
+    for expected in (
+        "Current directory: C:\\",
+        "Current directory: C:\\WORK",
+        "C drive mixed data",
+        "Directory of C:\\WORK",
+        "RENAMED.TXT",
+        "BIG.COM",
+    ):
+        if expected not in screen:
+            raise AssertionError(f"C: shell output is missing {expected!r}:\n{screen}")
+    if stats["edd_reads"] == 0 or stats["edd_writes"] == 0:
+        raise AssertionError(f"C: filesystem operations did not use EDD/LBA: {stats}")
+    if stats["chs_reads"] and stats["chs_writes"]:
+        # A: is read during startup/command reset, but this test performs no A: writes.
+        raise AssertionError(f"C: operations unexpectedly wrote through CHS: {stats}")
+
+    image = hard_disk_path.read_bytes()
+    layout = VOLUMES["C"]
+    if len(image) != layout["image_size"]:
+        raise AssertionError("C: raw image is not 4 MiB")
+    if image[13] != 2 or int.from_bytes(image[14:16], "little") != 65:
+        raise AssertionError("C: BPB does not use the required cluster/reserved layout")
+    if volume_fat(image, "C", 1) != volume_fat(image, "C", 2):
+        raise AssertionError("C: FAT copies are not synchronized")
+    fat = volume_fat(image, "C", 1)
+    root = root_entries(image, "C")
+    work = find_entry(root, b"WORK       ")
+    if read_file(image, fat, find_entry(root, b"ROOT    TXT"), "C") != b"Root data survives on C":
+        raise AssertionError("C: root WRITE failed")
+    work_cluster = int.from_bytes(work[26:28], "little")
+    work_files = directory_entries(image, fat, work_cluster, "C")
+    renamed = find_entry(work_files, b"RENAMED TXT")
+    copied_big = find_entry(work_files, b"BIG     COM")
+    if read_file(image, fat, renamed, "C") != b"C drive mixed data":
+        raise AssertionError("C: WRITE/REN did not preserve the file payload")
+    if read_file(image, fat, copied_big, "C") != big_payload:
+        raise AssertionError("C: COPY did not preserve the multi-cluster program")
+
+    type_screen, type_stats = run_shell(
+        floppy_path,
+        kernel,
+        ["TYPE C:\\BIG.COM"],
+        hard_disk_path=hard_disk_path,
+    )
+    if "SECOND-C-SECTOR" not in type_screen:
+        raise AssertionError(f"TYPE did not read C:'s second sector in a cluster:\n{type_screen}")
+    if type_stats["edd_reads"] == 0:
+        raise AssertionError("TYPE from C: did not use EDD reads")
+
+    # Exercise all 32 directory entries in a C: cluster, then force chain growth.
+    many_commands = ["MD C:\\MANY"] + [
+        f"WRITE C:\\MANY\\F{index:02d}.TXT c-file-{index:02d}" for index in range(33)
+    ]
+    many_commands += [
+        "DEL C:\\MANY\\F00.TXT",
+        "WRITE C:\\MANY\\NEW.TXT reused-c-slot",
+    ]
+    _, many_stats = run_shell(
+        floppy_path,
+        kernel,
+        many_commands,
+        hard_disk_path=hard_disk_path,
+    )
+    if many_stats["edd_writes"] == 0:
+        raise AssertionError("C: directory growth did not use EDD writes")
+    image = hard_disk_path.read_bytes()
+    fat = assert_fats_synced(image, "C")
+    many = find_entry(root_entries(image, "C"), b"MANY       ")
+    many_cluster = int.from_bytes(many[26:28], "little")
+    chain = []
+    cluster = many_cluster
+    while 2 <= cluster <= layout["max_cluster"] and cluster not in chain:
+        chain.append(cluster)
+        cluster = fat12_entry(fat, cluster)
+        if cluster >= 0x0FF8:
+            break
+    if len(chain) < 2:
+        raise AssertionError("C: subdirectory did not grow beyond its 2-sector cluster")
+    many_files = directory_entries(image, fat, many_cluster, "C")
+    names = {entry[:11] for entry in many_files}
+    if b"F00     TXT" in names or b"NEW     TXT" not in names:
+        raise AssertionError("C: directory did not reuse a deleted entry")
+    if read_file(image, fat, find_entry(many_files, b"NEW     TXT"), "C") != b"reused-c-slot":
+        raise AssertionError("C: reused directory slot has incorrect file data")
+
+    # Cross-volume COPY and REN are explicitly rejected before either disk is changed.
+    before_a = floppy_path.read_bytes()
+    before_c = hard_disk_path.read_bytes()
+    cross_screen, _ = run_shell(
+        floppy_path,
+        kernel,
+        [
+            "COPY A:\\HELLO.COM C:\\SHOULD.COM",
+            "REN A:\\HELLO.COM C:\\SHOULD.COM",
+        ],
+        hard_disk_path=hard_disk_path,
+    )
+    if cross_screen.count("Cross-drive COPY/REN is not supported") != 2:
+        raise AssertionError(f"cross-drive operations were not rejected safely:\n{cross_screen}")
+    if floppy_path.read_bytes() != before_a or hard_disk_path.read_bytes() != before_c:
+        raise AssertionError("rejected cross-drive operations modified a volume")
+
+
+def test_install_and_c_boot(
+    kernel: bytes, hello: Path, big_program: Path, temp: Path
+) -> None:
+    floppy_path = temp / "install-source-a.img"
+    hard_disk_path = temp / "prepared-c.img"
+    build_image(floppy_path, "A", [hello])
+    build_image(hard_disk_path, "C", [hello, big_program])
+
+    prepared = bytearray(hard_disk_path.read_bytes())
+    source_image = floppy_path.read_bytes()
+    saved_bpb = bytes(prepared[3:62])
+    saved_data_area = bytes(prepared[BOOT_RESERVED_SECTORS * SECTOR_SIZE :])
+    # Make the prepared target's executable regions unmistakably different.
+    prepared[0:3] = b"\xFA\xF4\xEB"
+    prepared[62:510] = bytes((index * 29 + 7) & 0xFF for index in range(448))
+    prepared[510:512] = b"\x55\xAA"
+    for sector in range(1, BOOT_RESERVED_SECTORS):
+        start = sector * SECTOR_SIZE
+        prepared[start : start + SECTOR_SIZE] = bytes([0x30 + sector % 190]) * SECTOR_SIZE
+    hard_disk_path.write_bytes(prepared)
+
+    install_screen, install_stats = run_shell(
+        floppy_path,
+        kernel,
+        ["INSTALL C:"],
+        hard_disk_path=hard_disk_path,
+    )
+    if "Installed MYSCREEN boot code and kernel on C:" not in install_screen:
+        raise AssertionError(f"INSTALL C: did not report success:\n{install_screen}")
+    if install_stats["edd_reads"] == 0 or install_stats["edd_writes"] < BOOT_RESERVED_SECTORS:
+        raise AssertionError(f"INSTALL C: did not transfer reserved sectors through EDD: {install_stats}")
+
+    installed = hard_disk_path.read_bytes()
+    if installed[3:62] != saved_bpb:
+        raise AssertionError("INSTALL C: changed the target BPB")
+    if installed[0:3] != source_image[0:3] or installed[62:512] != source_image[62:512]:
+        raise AssertionError("INSTALL C: did not install boot code while preserving BPB/signature")
+    kernel_end = BOOT_RESERVED_SECTORS * SECTOR_SIZE
+    if installed[SECTOR_SIZE:kernel_end] != source_image[SECTOR_SIZE:kernel_end]:
+        raise AssertionError("INSTALL C: did not copy all 64 reserved kernel sectors")
+    if installed[kernel_end:] != saved_data_area:
+        raise AssertionError("INSTALL C: modified FATs, root directory, or file data")
+
+    boot_screen, boot_stats = run_shell(
+        floppy_path,
+        kernel,
+        ["DIR"],
+        hard_disk_path=hard_disk_path,
+        boot_drive=0x80,
+        boot=True,
+    )
+    if "Directory of C:\\" not in boot_screen or "HELLO.COM" not in boot_screen:
+        raise AssertionError(f"installed C: image did not boot into its FAT12 shell:\n{boot_screen}")
+    if boot_stats["edd_reads"] < BOOT_KERNEL_SECTORS:
+        raise AssertionError(f"C: bootloader did not load reserved sectors with EDD: {boot_stats}")
+
+    # An incompatible BPB must be rejected without touching the prepared disk.
+    invalid_path = temp / "invalid-c.img"
+    invalid = bytearray(hard_disk_path.read_bytes())
+    invalid[13] = 1
+    invalid_path.write_bytes(invalid)
+    before_invalid = invalid_path.read_bytes()
+    invalid_screen, _ = run_shell(
+        floppy_path,
+        kernel,
+        ["INSTALL C:"],
+        hard_disk_path=invalid_path,
+    )
+    if "required FAT12 layout" not in invalid_screen:
+        raise AssertionError(f"INSTALL C: did not reject an incompatible BPB:\n{invalid_screen}")
+    if invalid_path.read_bytes() != before_invalid:
+        raise AssertionError("INSTALL C: modified the target with an incompatible BPB")
 
 
 def main() -> None:
     build = ROOT / "build"
     kernel = (build / "kernel.bin").read_bytes()
-    big_payload = bytes((index * 37 + 11) & 0xFF for index in range(1500))
+    if len(kernel) > BOOT_KERNEL_SECTORS * SECTOR_SIZE:
+        raise AssertionError("kernel exceeds the bootloader's 64-sector reserved area")
 
-    with tempfile.TemporaryDirectory(prefix="myscreen-fs-test-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="myscreen-fat12-test-") as temporary:
         temp = Path(temporary)
+        hello = build / "HELLO.COM"
         big_program = temp / "BIG.COM"
-        test_image = temp / "filesystem.img"
+        # Put a marker in sector two so TYPE must traverse both sectors of C:'s
+        # first 2-sector cluster, not just the first data sector.
+        big_payload = b"A" * 512 + b"SECOND-C-SECTOR" + b"B" * (1800 - 512 - len(b"SECOND-C-SECTOR"))
         big_program.write_bytes(big_payload)
-        subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "tools" / "mkimage.py"),
-                str(build / "boot.bin"),
-                str(build / "kernel.bin"),
-                str(test_image),
-                "--program",
-                str(build / "HELLO.COM"),
-                "--program",
-                str(big_program),
-            ],
-            check=True,
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
+        test_floppy = temp / "filesystem-a.img"
+        build_image(test_floppy, "A", [hello, big_program])
 
-        commands = [
-            "MD WORK",
-            "MD WORK\\SUB",
-            "WRITE WORK\\NOTE.TXT Keep Mixed Case",
-            "COPY WORK\\NOTE.TXT WORK\\SUB",
-            "REN WORK\\NOTE.TXT RENAMED.TXT",
-            "WRITE WORK\\BIG.BIN stale-data",
-            "COPY BIG.COM WORK\\BIG.BIN",
-            "MD MANY",
-            *[f"WRITE MANY\\F{index:02d}.TXT entry-{index}" for index in range(15)],
-            "DEL MANY\\F00.TXT",
-            "WRITE MANY\\NEW.TXT reused-slot",
-            "DIR A:/WORK",
-        ]
-        screen = run_shell(test_image, kernel, commands)
-        for expected in ("Directory of A:\\WORK", "SUB  <DIR>", "RENAMED.TXT", "BIG.BIN"):
-            if expected not in screen:
-                raise AssertionError(f"shell output is missing {expected!r}:\n{screen}")
+        test_floppy_filesystem(kernel, hello, big_program, temp)
+        test_hard_disk_filesystem(kernel, hello, big_program, test_floppy, temp)
+        test_install_and_c_boot(kernel, hello, big_program, temp)
 
-        image = test_image.read_bytes()
-        fat1 = image[FAT1_LBA * SECTOR_SIZE : (FAT1_LBA + 9) * SECTOR_SIZE]
-        fat2 = image[FAT2_LBA * SECTOR_SIZE : (FAT2_LBA + 9) * SECTOR_SIZE]
-        if fat1 != fat2:
-            raise AssertionError("FAT copies are not synchronized")
-        root = root_entries(image)
-        work = find_entry(root, b"WORK       ")
-        many = find_entry(root, b"MANY       ")
-        if not (work[11] & 0x10) or not (many[11] & 0x10):
-            raise AssertionError("MD did not create directory entries")
-
-        work_cluster = int.from_bytes(work[26:28], "little")
-        work_files = directory_entries(image, fat1, work_cluster)
-        sub = find_entry(work_files, b"SUB        ")
-        renamed = find_entry(work_files, b"RENAMED TXT")
-        copied_big = find_entry(work_files, b"BIG     BIN")
-        if not (sub[11] & 0x10):
-            raise AssertionError("nested directory did not retain the directory attribute")
-        if read_file(image, fat1, renamed) != b"Keep Mixed Case":
-            raise AssertionError("WRITE/REN did not preserve the file payload")
-        if read_file(image, fat1, copied_big) != big_payload:
-            raise AssertionError("COPY did not duplicate the complete multi-cluster file")
-
-        sub_cluster = int.from_bytes(sub[26:28], "little")
-        sub_files = directory_entries(image, fat1, sub_cluster)
-        if read_file(image, fat1, find_entry(sub_files, b"NOTE    TXT")) != b"Keep Mixed Case":
-            raise AssertionError("COPY to an existing directory did not preserve the source name/data")
-
-        many_cluster = int.from_bytes(many[26:28], "little")
-        many_chain = []
-        cluster = many_cluster
-        while 2 <= cluster <= 2784 and cluster not in many_chain:
-            many_chain.append(cluster)
-            cluster = fat12_entry(fat1, cluster)
-            if cluster >= 0x0FF8:
-                break
-        if len(many_chain) < 2:
-            raise AssertionError("subdirectory did not grow after its first cluster filled")
-        many_files = directory_entries(image, fat1, many_cluster)
-        names = {entry[:11] for entry in many_files}
-        if b"F00     TXT" in names or b"NEW     TXT" not in names:
-            raise AssertionError("deleted directory slots were not reused correctly")
-        if read_file(image, fat1, find_entry(many_files, b"NEW     TXT")) != b"reused-slot":
-            raise AssertionError("reused directory slot contains the wrong file")
-
-        current_screen = run_shell(
-            test_image,
-            kernel,
-            [
-                "CD A:\\WORK\\SUB",
-                "CD A:",
-                "TYPE NOTE.TXT",
-                "CD ..",
-                "CD SUB",
-                "RD A:\\WORK",
-            ],
-        )
-        for expected in ("Current directory: A:\\WORK\\SUB", "Keep Mixed Case", "Cannot remove the current directory"):
-            if expected not in current_screen:
-                raise AssertionError(f"CD/TYPE/RD output is missing {expected!r}:\n{current_screen}")
-
-        cleanup_screen = run_shell(
-            test_image,
-            kernel,
-            [
-                "CD ..",
-                "CD ..",
-                "DIR A:/WORK",
-                "RD A:\\WORK\\SUB",
-                "DEL A:\\WORK\\SUB/NOTE.TXT",
-                "RD A:\\WORK\\SUB",
-                "DEL A:\\WORK\\RENAMED.TXT",
-                "DEL A:\\WORK\\BIG.BIN",
-                "RD A:\\WORK",
-                "MKDIR TEMP",
-                "RMDIR TEMP",
-                "CD A:",
-                "DIR",
-            ],
-        )
-        if "Directory is not empty." not in cleanup_screen:
-            raise AssertionError(f"RD did not reject a non-empty directory:\n{cleanup_screen}")
-        final_image = test_image.read_bytes()
-        final_root_names = {entry[:11] for entry in root_entries(final_image)}
-        if b"WORK       " in final_root_names or b"TEMP       " in final_root_names:
-            raise AssertionError("RD/RMDIR failed to remove empty directories")
-        print("FAT12 directory/path shell tests passed (CD, MD, RD, COPY, REN, DIR, TYPE, DEL).")
+    print("FAT12 A:/C: paths, file/directory operations, EDD, install, and boot tests passed.")
 
 
 if __name__ == "__main__":

@@ -7,9 +7,9 @@ BUILD := build
 PROGRAMS ?= $(BUILD)/HELLO.COM
 PROGRAM_FLAGS = $(foreach program,$(PROGRAMS),--program $(program))
 
-.PHONY: all run clean
+.PHONY: all run run-c clean
 
-all: $(BUILD)/myscreen.img
+all: $(BUILD)/myscreen.img $(BUILD)/myscreen-c.img
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -39,10 +39,22 @@ $(BUILD)/HELLO.COM: $(BUILD)/hello.o programs/com.ld
 	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/hello.o
 
 $(BUILD)/myscreen.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(PROGRAMS) tools/mkimage.py
-	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $@ $(PROGRAM_FLAGS)
+	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $@ --volume A $(PROGRAM_FLAGS)
+
+$(BUILD)/myscreen-c.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(PROGRAMS) tools/mkimage.py
+	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $@ --volume C $(PROGRAM_FLAGS)
 
 run: all
-	$(QEMU) -m 16M -drive file=$(BUILD)/myscreen.img,format=raw,if=floppy -boot order=a
+	$(QEMU) -m 16M \
+		-drive file=$(BUILD)/myscreen.img,format=raw,if=floppy,index=0 \
+		-drive file=$(BUILD)/myscreen-c.img,format=raw,if=ide,index=0 \
+		-boot order=a
+
+run-c: all
+	$(QEMU) -m 16M \
+		-drive file=$(BUILD)/myscreen.img,format=raw,if=floppy,index=0 \
+		-drive file=$(BUILD)/myscreen-c.img,format=raw,if=ide,index=0 \
+		-boot order=c
 
 clean:
 	rm -rf $(BUILD)

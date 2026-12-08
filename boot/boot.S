@@ -51,6 +51,29 @@ boot_start:
 read_sector:
     mov byte ptr [retry_count], 3
 try_read:
+    cmp byte ptr [boot_drive], 0x80
+    jb try_read_floppy
+
+    # Hard disks use BIOS EDD LBA reads; a one-sector DAP transfer avoids
+    # relying on the disk's translated CHS geometry.
+    mov byte ptr [disk_packet], 0x10
+    mov byte ptr [disk_packet + 1], 0
+    mov word ptr [disk_packet + 2], 1
+    mov bx, word ptr [load_offset]
+    mov word ptr [disk_packet + 4], bx
+    mov word ptr [disk_packet + 6], 0
+    mov ax, word ptr [load_lba]
+    mov word ptr [disk_packet + 8], ax
+    mov word ptr [disk_packet + 10], 0
+    mov dword ptr [disk_packet + 12], 0
+    mov si, OFFSET FLAT:disk_packet
+    mov dl, byte ptr [boot_drive]
+    mov ah, 0x42
+    int 0x13
+    jnc read_ok
+    jmp read_failed
+
+try_read_floppy:
     xor ax, ax
     mov es, ax
     mov bx, word ptr [load_offset]
@@ -62,6 +85,7 @@ try_read:
     int 0x13
     jnc read_ok
 
+read_failed:
     # Reset the disk controller and retry this sector up to three times.
     xor ax, ax
     mov dl, byte ptr [boot_drive]
@@ -78,6 +102,7 @@ halt:
 
 read_ok:
     add word ptr [load_offset], 512
+    inc word ptr [load_lba]
     inc byte ptr [sector]
     cmp byte ptr [sector], 19
     jb sector_ready
@@ -120,6 +145,9 @@ sector:      .byte 0
 sectors_left:.byte 0
 retry_count: .byte 0
 load_offset: .word 0
+load_lba:    .word 1
+disk_packet: .byte 0x10, 0
+              .word 1, 0, 0, 1, 0, 0, 0
 
 .org 510
 .word 0xAA55

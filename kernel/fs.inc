@@ -1,24 +1,33 @@
-# FAT12 support for the 1.44 MB A: floppy. The first 65 sectors are reserved
-# for the BIOS boot sector and the fixed-size MYSCREEN kernel.
-.equ FAT12_FAT1_LBA,       65
-.equ FAT12_FAT2_LBA,       74
-.equ FAT12_FAT_SECTORS,     9
-.equ FAT12_ROOT_LBA,        83
-.equ FAT12_ROOT_SECTORS,    14
-.equ FAT12_ROOT_ENTRIES,    224
-.equ FAT12_DATA_LBA,        97
-.equ FAT12_CLUSTER_COUNT,   2783
-.equ FAT12_MAX_CLUSTER,     2784
+# A: is a standard 1.44 MB FAT12 floppy. C: is a small 4 MiB FAT12 hard
+# disk volume; two sectors per cluster keep its cluster count FAT12-compatible.
+.equ FAT12_FAT1_LBA_A,       65
+.equ FAT12_FAT2_LBA_A,       74
+.equ FAT12_FAT_SECTORS_A,     9
+.equ FAT12_ROOT_LBA_A,        83
+.equ FAT12_ROOT_SECTORS,      14
+.equ FAT12_ROOT_ENTRIES,     224
+.equ FAT12_DATA_LBA_A,        97
+.equ FAT12_CLUSTER_COUNT_A, 2783
+.equ FAT12_MAX_CLUSTER_A,   2784
+.equ FAT12_FAT1_LBA_C,       65
+.equ FAT12_FAT2_LBA_C,       77
+.equ FAT12_FAT_SECTORS_C,    12
+.equ FAT12_ROOT_LBA_C,       89
+.equ FAT12_DATA_LBA_C,      103
+.equ FAT12_CLUSTER_COUNT_C,4044
+.equ FAT12_MAX_CLUSTER_C,  4045
+.equ FAT12_SECTORS_PER_CLUSTER_A, 1
+.equ FAT12_SECTORS_PER_CLUSTER_C, 2
+.equ FAT12_MEDIA_A,        0xF0
+.equ FAT12_MEDIA_C,        0xF8
 .equ FAT12_EOC_MIN,         0x0FF8
 .equ FAT12_EOC,             0x0FFF
-.equ FAT12_DIR_ENTRIES_PER_CLUSTER, 16
 .equ MAX_PATH_DEPTH,        32
 .equ COM_LOAD_SEGMENT,      0x1000
 .equ COM_LOAD_OFFSET,       0x0100
 .equ COM_MAX_SIZE,          0xF000
 
-# Load FAT1 and the complete root directory into RAM. Subdirectory sectors are
-# fetched on demand; BIOS CHS transfers use the one-sector io_buffer.
+# Load FAT1 and the complete root directory into RAM for the selected volume.
 fs_init:
     push ax
     push bx
@@ -33,30 +42,62 @@ fs_init:
     mov es, ax
     mov byte ptr [fs_ready], 0
 
-    # Reset BIOS floppy state before each command so media swaps are seen.
+    # Reset the selected BIOS device before each command. A: uses CHS; C: EDD.
     xor ax, ax
     mov dl, byte ptr [disk_drive]
     int 0x13
     jc fs_init_done
 
-    mov word ptr [fs_lba], FAT12_FAT1_LBA
-    mov word ptr [fs_sector_count], FAT12_FAT_SECTORS
+    cmp byte ptr [disk_drive], 0x80
+    jb fs_init_floppy_layout
+    mov word ptr [fs_fat1_lba], FAT12_FAT1_LBA_C
+    mov word ptr [fs_fat2_lba], FAT12_FAT2_LBA_C
+    mov word ptr [fs_fat_sectors], FAT12_FAT_SECTORS_C
+    mov word ptr [fs_root_lba], FAT12_ROOT_LBA_C
+    mov word ptr [fs_data_lba], FAT12_DATA_LBA_C
+    mov word ptr [fs_cluster_count], FAT12_CLUSTER_COUNT_C
+    mov word ptr [fs_max_cluster], FAT12_MAX_CLUSTER_C
+    mov word ptr [fs_sectors_per_cluster], FAT12_SECTORS_PER_CLUSTER_C
+    mov word ptr [fs_entries_per_cluster], FAT12_SECTORS_PER_CLUSTER_C * 16
+    mov byte ptr [fs_media_descriptor], FAT12_MEDIA_C
+    jmp fs_init_read_volume
+fs_init_floppy_layout:
+    mov word ptr [fs_fat1_lba], FAT12_FAT1_LBA_A
+    mov word ptr [fs_fat2_lba], FAT12_FAT2_LBA_A
+    mov word ptr [fs_fat_sectors], FAT12_FAT_SECTORS_A
+    mov word ptr [fs_root_lba], FAT12_ROOT_LBA_A
+    mov word ptr [fs_data_lba], FAT12_DATA_LBA_A
+    mov word ptr [fs_cluster_count], FAT12_CLUSTER_COUNT_A
+    mov word ptr [fs_max_cluster], FAT12_MAX_CLUSTER_A
+    mov word ptr [fs_sectors_per_cluster], FAT12_SECTORS_PER_CLUSTER_A
+    mov word ptr [fs_entries_per_cluster], FAT12_SECTORS_PER_CLUSTER_A * 16
+    mov byte ptr [fs_media_descriptor], FAT12_MEDIA_A
+
+fs_init_read_volume:
+    mov ax, word ptr [fs_fat1_lba]
+    mov word ptr [fs_lba], ax
+    mov ax, word ptr [fs_fat_sectors]
+    mov word ptr [fs_sector_count], ax
     mov di, OFFSET FLAT:fat_buffer
     call fs_read_region
     jc fs_init_done
 
-    mov word ptr [fs_lba], FAT12_ROOT_LBA
+    mov ax, word ptr [fs_root_lba]
+    mov word ptr [fs_lba], ax
     mov word ptr [fs_sector_count], FAT12_ROOT_SECTORS
     mov di, OFFSET FLAT:root_buffer
     call fs_read_region
     jc fs_init_done
 
-    cmp byte ptr [fat_buffer], 0xF0
+    mov al, byte ptr [fs_media_descriptor]
+    cmp byte ptr [fat_buffer], al
     jne fs_init_done
     cmp byte ptr [fat_buffer + 1], 0xFF
     jne fs_init_done
     cmp byte ptr [fat_buffer + 2], 0xFF
     jne fs_init_done
+    mov al, byte ptr [disk_drive]
+    mov byte ptr [fs_loaded_drive], al
     mov byte ptr [fs_ready], 1
 
 fs_init_done:
@@ -68,6 +109,18 @@ fs_init_done:
     pop cx
     pop bx
     pop ax
+    ret
+
+# Reload whichever logical drive is currently selected by the shell.
+fs_init_current:
+    cmp byte ptr [current_drive], 0
+    jne fs_init_current_c
+    mov byte ptr [disk_drive], 0
+    jmp fs_init_current_load
+fs_init_current_c:
+    mov byte ptr [disk_drive], 0x80
+fs_init_current_load:
+    call fs_init
     ret
 
 # Read fs_sector_count sectors from fs_lba into ES:DI.
@@ -125,15 +178,15 @@ disk_transfer_retry:
     xor ax, ax
     mov ds, ax
     mov es, ax
+    cmp byte ptr [disk_drive], 0x80
+    jae disk_transfer_edd
 
-    # 18 sectors/track, two heads: cylinder = LBA/36.
+    # A: floppy uses its fixed 18-sector, two-head CHS geometry.
     mov ax, word ptr [io_lba]
     xor dx, dx
     mov bx, 36
     div bx
     mov ch, al
-
-    # The remainder selects head (0/1) and one-based sector (1..18).
     mov ax, dx
     xor dx, dx
     mov bx, 18
@@ -141,14 +194,34 @@ disk_transfer_retry:
     mov dh, al
     mov cl, dl
     inc cl
-
     mov dl, byte ptr [disk_drive]
     mov bx, OFFSET FLAT:io_buffer
     mov ah, byte ptr [io_function]
     mov al, 1
     int 0x13
     jnc disk_transfer_ok
+    jmp disk_transfer_failed
 
+disk_transfer_edd:
+    # C: hard disk uses one-sector INT 13h extensions transfers.
+    mov byte ptr [disk_packet], 0x10
+    mov byte ptr [disk_packet + 1], 0
+    mov word ptr [disk_packet + 2], 1
+    mov word ptr [disk_packet + 4], OFFSET FLAT:io_buffer
+    mov word ptr [disk_packet + 6], 0
+    mov ax, word ptr [io_lba]
+    mov word ptr [disk_packet + 8], ax
+    mov word ptr [disk_packet + 10], 0
+    mov dword ptr [disk_packet + 12], 0
+    mov si, OFFSET FLAT:disk_packet
+    mov dl, byte ptr [disk_drive]
+    mov ah, byte ptr [io_function]
+    or ah, 0x40
+    xor al, al
+    int 0x13
+    jnc disk_transfer_ok
+
+disk_transfer_failed:
     xor ax, ax
     mov dl, byte ptr [disk_drive]
     int 0x13
@@ -171,7 +244,16 @@ disk_transfer_done:
     pop ax
     ret
 
-# Copy fs_sector_count sectors from DS:SI to the floppy starting at fs_lba.
+# AX=cluster; return the first sector of that cluster in AX.
+cluster_to_lba:
+    sub ax, 2
+    xor dx, dx
+    mov bx, word ptr [fs_sectors_per_cluster]
+    mul bx
+    add ax, word ptr [fs_data_lba]
+    ret
+
+# Copy fs_sector_count sectors from DS:SI to the selected volume at fs_lba.
 fs_write_region:
     push ax
     push bx
@@ -204,21 +286,26 @@ fs_write_region_done:
     ret
 
 fs_sync_fat:
-    mov word ptr [fs_lba], FAT12_FAT1_LBA
-    mov word ptr [fs_sector_count], FAT12_FAT_SECTORS
+    mov ax, word ptr [fs_fat1_lba]
+    mov word ptr [fs_lba], ax
+    mov ax, word ptr [fs_fat_sectors]
+    mov word ptr [fs_sector_count], ax
     mov si, OFFSET FLAT:fat_buffer
     call fs_write_region
     jc fs_sync_fat_done
 
-    mov word ptr [fs_lba], FAT12_FAT2_LBA
-    mov word ptr [fs_sector_count], FAT12_FAT_SECTORS
+    mov ax, word ptr [fs_fat2_lba]
+    mov word ptr [fs_lba], ax
+    mov ax, word ptr [fs_fat_sectors]
+    mov word ptr [fs_sector_count], ax
     mov si, OFFSET FLAT:fat_buffer
     call fs_write_region
 fs_sync_fat_done:
     ret
 
 fs_sync_root:
-    mov word ptr [fs_lba], FAT12_ROOT_LBA
+    mov ax, word ptr [fs_root_lba]
+    mov word ptr [fs_lba], ax
     mov word ptr [fs_sector_count], FAT12_ROOT_SECTORS
     mov si, OFFSET FLAT:root_buffer
     call fs_write_region
@@ -275,7 +362,8 @@ fat_set_store:
 
 allocate_cluster:
     mov word ptr [scan_cluster], 2
-    mov word ptr [clusters_to_scan], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [clusters_to_scan], ax
 allocate_cluster_loop:
     mov ax, word ptr [scan_cluster]
     call fat_get
@@ -301,12 +389,13 @@ free_chain:
     push bx
     push dx
     mov word ptr [chain_cluster], ax
-    mov word ptr [chain_steps], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [chain_steps], ax
 free_chain_loop:
     mov ax, word ptr [chain_cluster]
     cmp ax, 2
     jb free_chain_done
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja free_chain_done
     call fat_get
     mov word ptr [chain_next], ax
@@ -512,16 +601,17 @@ find_entry_subdirectory:
     mov ax, word ptr [dir_search_cluster]
     cmp ax, 2
     jb find_entry_bad_chain
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja find_entry_bad_chain
     mov word ptr [dir_scan_cluster], ax
-    mov word ptr [dir_scan_steps], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [dir_scan_steps], ax
 find_entry_sub_cluster:
     mov ax, word ptr [dir_scan_cluster]
     call directory_load_cluster
     jc find_entry_disk_error
     mov di, OFFSET FLAT:dir_buffer
-    mov cx, FAT12_DIR_ENTRIES_PER_CLUSTER
+    mov cx, word ptr [fs_entries_per_cluster]
 find_entry_sub_loop:
     cmp byte ptr [di], 0
     je find_entry_sub_end_marker
@@ -581,7 +671,7 @@ find_entry_sub_follow_chain:
     jae find_entry_sub_chain_end
     cmp ax, 2
     jb find_entry_bad_chain
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja find_entry_bad_chain
     mov word ptr [dir_scan_cluster], ax
     dec word ptr [dir_scan_steps]
@@ -633,7 +723,8 @@ directory_reserve_entry:
     mov word ptr [dir_entry_cluster], ax
     mov di, OFFSET FLAT:dir_buffer
     xor ax, ax
-    mov cx, 256
+    mov cx, word ptr [fs_sectors_per_cluster]
+    shl cx, 8
     cld
     rep stosw
     mov word ptr [free_entry_ptr], OFFSET FLAT:dir_buffer
@@ -657,17 +748,16 @@ directory_reserve_ok:
     clc
     ret
 
-# Read/write one data cluster into/from dir_buffer. AX selects the cluster.
+# Read/write a complete data cluster into/from dir_buffer. AX selects cluster.
 directory_load_cluster:
     mov word ptr [dir_io_cluster], ax
     cmp ax, 2
     jb directory_load_bad_cluster
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja directory_load_bad_cluster
-    sub ax, 2
-    add ax, FAT12_DATA_LBA
-    call disk_read_lba
-    jc directory_load_done
+    call cluster_to_lba
+    mov word ptr [dir_io_lba], ax
+    mov word ptr [dir_io_sector_index], 0
     push ax
     push cx
     push si
@@ -675,11 +765,20 @@ directory_load_cluster:
     push es
     xor ax, ax
     mov es, ax
-    mov si, OFFSET FLAT:io_buffer
     mov di, OFFSET FLAT:dir_buffer
+directory_load_sector:
+    mov ax, word ptr [dir_io_lba]
+    add ax, word ptr [dir_io_sector_index]
+    call disk_read_lba
+    jc directory_load_sector_error
+    mov si, OFFSET FLAT:io_buffer
     mov cx, 256
     cld
     rep movsw
+    inc word ptr [dir_io_sector_index]
+    mov ax, word ptr [dir_io_sector_index]
+    cmp ax, word ptr [fs_sectors_per_cluster]
+    jb directory_load_sector
     pop es
     pop di
     pop si
@@ -687,17 +786,27 @@ directory_load_cluster:
     pop ax
     clc
     ret
+directory_load_sector_error:
+    pop es
+    pop di
+    pop si
+    pop cx
+    pop ax
+    stc
+    ret
 directory_load_bad_cluster:
     stc
-directory_load_done:
     ret
 
 directory_write_cluster:
     mov word ptr [dir_io_cluster], ax
     cmp ax, 2
     jb directory_write_bad_cluster
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja directory_write_bad_cluster
+    call cluster_to_lba
+    mov word ptr [dir_io_lba], ax
+    mov word ptr [dir_io_sector_index], 0
     push ax
     push cx
     push si
@@ -706,18 +815,33 @@ directory_write_cluster:
     xor ax, ax
     mov es, ax
     mov si, OFFSET FLAT:dir_buffer
+directory_write_sector:
     mov di, OFFSET FLAT:io_buffer
     mov cx, 256
     cld
     rep movsw
+    mov ax, word ptr [dir_io_lba]
+    add ax, word ptr [dir_io_sector_index]
+    call disk_write_lba
+    jc directory_write_sector_error
+    inc word ptr [dir_io_sector_index]
+    mov ax, word ptr [dir_io_sector_index]
+    cmp ax, word ptr [fs_sectors_per_cluster]
+    jb directory_write_sector
     pop es
     pop di
     pop si
     pop cx
     pop ax
-    sub ax, 2
-    add ax, FAT12_DATA_LBA
-    call disk_write_lba
+    clc
+    ret
+directory_write_sector_error:
+    pop es
+    pop di
+    pop si
+    pop cx
+    pop ax
+    stc
     ret
 directory_write_bad_cluster:
     stc
@@ -743,6 +867,9 @@ path_resolve:
     mov byte ptr [path_had_component], 0
     mov byte ptr [path_trailing_separator], 0
     mov byte ptr [path_absolute], 0
+    mov byte ptr [path_drive_explicit], 0
+    mov al, byte ptr [current_drive]
+    mov byte ptr [path_target_drive], al
     mov word ptr [path_result_parent], 0
     mov word ptr [path_result_cluster], 0
 
@@ -760,12 +887,25 @@ path_drive_check:
     cmp byte ptr [si + 1], ':'
     jne path_leading_separator
     cmp al, 'A'
+    je path_drive_a
+    cmp al, 'C'
     jne path_bad_path
+    mov byte ptr [path_target_drive], 1
+    jmp path_drive_selected
+path_drive_a:
+    mov byte ptr [path_target_drive], 0
+path_drive_selected:
+    mov byte ptr [path_drive_explicit], 1
     add si, 2
     cmp byte ptr [si], '/'
     je path_drive_absolute
     cmp byte ptr [si], 0x5C
-    jne path_setup_work
+    je path_drive_absolute
+    mov al, byte ptr [path_target_drive]
+    cmp al, byte ptr [current_drive]
+    je path_setup_work
+    mov byte ptr [path_absolute], 1
+    jmp path_setup_work
 path_drive_absolute:
     mov byte ptr [path_absolute], 1
     inc si
@@ -779,6 +919,23 @@ path_root_absolute:
     mov byte ptr [path_absolute], 1
     inc si
 path_setup_work:
+    cmp byte ptr [path_target_drive], 0
+    jne path_select_c_drive
+    mov byte ptr [disk_drive], 0
+    jmp path_check_loaded_drive
+path_select_c_drive:
+    mov byte ptr [disk_drive], 0x80
+path_check_loaded_drive:
+    mov al, byte ptr [disk_drive]
+    cmp al, byte ptr [fs_loaded_drive]
+    jne path_reload_volume
+    cmp byte ptr [path_drive_explicit], 1
+    jne path_drive_ready
+path_reload_volume:
+    call fs_init
+path_drive_ready:
+    cmp byte ptr [fs_ready], 1
+    jne path_disk_error
     cmp byte ptr [path_absolute], 1
     je path_work_root
     call path_copy_cwd_to_work
@@ -889,7 +1046,7 @@ path_normal_directory:
     mov ax, word ptr [di + 26]
     cmp ax, 2
     jb path_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja path_corrupt
     mov word ptr [path_entry_cluster], ax
     call path_push_directory
@@ -1013,11 +1170,15 @@ path_copy_work_to_cwd:
 print_work_path:
     mov al, byte ptr [path_work_depth]
     mov byte ptr [path_print_depth], al
+    mov al, byte ptr [path_target_drive]
+    mov byte ptr [path_print_drive], al
     mov si, OFFSET FLAT:path_work_names
     jmp print_path_names
 print_cwd_path:
     mov al, byte ptr [cwd_depth]
     mov byte ptr [path_print_depth], al
+    mov al, byte ptr [current_drive]
+    mov byte ptr [path_print_drive], al
     mov si, OFFSET FLAT:cwd_names
 print_path_names:
     push ax
@@ -1027,6 +1188,10 @@ print_path_names:
     push si
     mov word ptr [path_print_names_ptr], si
     mov al, 'A'
+    cmp byte ptr [path_print_drive], 0
+    je print_path_drive_ready
+    mov al, 'C'
+print_path_drive_ready:
     call putc
     mov al, ':'
     call putc
@@ -1153,7 +1318,7 @@ handle_directory_reserve_error:
     jmp handle_file_corrupt
 
 handle_dir:
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_buf
@@ -1196,16 +1361,17 @@ handle_dir_subdirectory:
     mov ax, word ptr [directory_list_cluster]
     cmp ax, 2
     jb handle_file_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja handle_file_corrupt
     mov word ptr [dir_scan_cluster], ax
-    mov word ptr [dir_scan_steps], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [dir_scan_steps], ax
 handle_dir_sub_cluster:
     mov ax, word ptr [dir_scan_cluster]
     call directory_load_cluster
     jc handle_disk_error
     mov di, OFFSET FLAT:dir_buffer
-    mov cx, FAT12_DIR_ENTRIES_PER_CLUSTER
+    mov cx, word ptr [fs_entries_per_cluster]
 handle_dir_sub_loop:
     cmp byte ptr [di], 0
     je handle_dir_done
@@ -1227,7 +1393,7 @@ handle_dir_sub_next:
     jae handle_dir_done
     cmp ax, 2
     jb handle_file_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja handle_file_corrupt
     mov word ptr [dir_scan_cluster], ax
     dec word ptr [dir_scan_steps]
@@ -1255,7 +1421,7 @@ print_directory_entry_newline:
     ret
 
 handle_cd:
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_buf
@@ -1265,6 +1431,8 @@ handle_cd:
     call path_resolve
     cmp byte ptr [path_error], 0
     jne handle_path_error
+    mov al, byte ptr [path_target_drive]
+    mov byte ptr [current_drive], al
     call path_copy_work_to_cwd
     mov si, OFFSET FLAT:current_directory_prefix
     call puts
@@ -1272,13 +1440,164 @@ handle_cd:
     call print_newline
     ret
 
+handle_drive_a:
+    mov byte ptr [path_target_drive], 0
+    jmp handle_drive_switch
+handle_drive_c:
+    mov byte ptr [path_target_drive], 1
+handle_drive_switch:
+    cmp byte ptr [path_target_drive], 0
+    jne handle_drive_switch_c
+    mov byte ptr [disk_drive], 0
+    jmp handle_drive_switch_load
+handle_drive_switch_c:
+    mov byte ptr [disk_drive], 0x80
+handle_drive_switch_load:
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    mov al, byte ptr [path_target_drive]
+    mov byte ptr [current_drive], al
+    mov byte ptr [cwd_depth], 0
+    mov si, OFFSET FLAT:current_directory_prefix
+    call puts
+    call print_cwd_path
+    call print_newline
+    ret
+
+handle_install_usage:
+    mov si, OFFSET FLAT:install_usage_message
+    call puts
+    ret
+
+# Install the resident boot sector and loaded kernel into C:'s reserved sectors.
+handle_install:
+    mov si, OFFSET FLAT:input_buf
+    add si, 7
+    call skip_spaces
+    cmp byte ptr [si], 'C'
+    jne handle_install_usage
+    cmp byte ptr [si + 1], ':'
+    jne handle_install_usage
+    cmp byte ptr [si + 2], 0
+    je handle_install_target
+    cmp byte ptr [si + 2], 0x5C
+    je handle_install_root_suffix
+    cmp byte ptr [si + 2], '/'
+    jne handle_install_usage
+handle_install_root_suffix:
+    cmp byte ptr [si + 3], 0
+    jne handle_install_usage
+handle_install_target:
+    mov byte ptr [disk_drive], 0x80
+    call fs_init
+    cmp byte ptr [fs_ready], 1
+    jne handle_install_bad_volume
+    xor ax, ax
+    call disk_read_lba
+    jc handle_install_io_error
+    cmp word ptr [io_buffer + 11], 512
+    jne handle_install_bad_volume_restore
+    cmp byte ptr [io_buffer + 13], FAT12_SECTORS_PER_CLUSTER_C
+    jne handle_install_bad_volume_restore
+    cmp word ptr [io_buffer + 14], 65
+    jne handle_install_bad_volume_restore
+    cmp byte ptr [io_buffer + 16], 2
+    jne handle_install_bad_volume_restore
+    cmp word ptr [io_buffer + 17], FAT12_ROOT_ENTRIES
+    jne handle_install_bad_volume_restore
+    cmp word ptr [io_buffer + 19], 8192
+    jne handle_install_bad_volume_restore
+    cmp byte ptr [io_buffer + 21], FAT12_MEDIA_C
+    jne handle_install_bad_volume_restore
+    cmp word ptr [io_buffer + 22], FAT12_FAT_SECTORS_C
+    jne handle_install_bad_volume_restore
+    cmp word ptr [io_buffer + 510], 0xAA55
+    jne handle_install_bad_volume_restore
+
+    # Save C:'s BPB sector, then copy executable boot code from the boot disk.
+    push es
+    xor ax, ax
+    mov es, ax
+    mov si, OFFSET FLAT:io_buffer
+    mov di, OFFSET FLAT:install_boot_buffer
+    mov cx, 256
+    cld
+    rep movsw
+    pop es
+
+    mov al, byte ptr [boot_bios_drive]
+    mov byte ptr [disk_drive], al
+    xor ax, ax
+    call disk_read_lba
+    jc handle_install_io_error
+    push es
+    xor ax, ax
+    mov es, ax
+    mov si, OFFSET FLAT:io_buffer
+    mov di, OFFSET FLAT:install_boot_buffer
+    mov cx, 3
+    cld
+    rep movsb
+    mov si, OFFSET FLAT:io_buffer + 62
+    mov di, OFFSET FLAT:install_boot_buffer + 62
+    mov cx, 450
+    rep movsb
+    pop es
+
+    # Copy all 64 reserved kernel sectors from the boot medium to C: first;
+    # replace the target boot sector only after the kernel transfer succeeds.
+    mov word ptr [install_lba], 1
+    mov word ptr [install_sector_count], 64
+handle_install_kernel_loop:
+    mov al, byte ptr [boot_bios_drive]
+    mov byte ptr [disk_drive], al
+    mov ax, word ptr [install_lba]
+    call disk_read_lba
+    jc handle_install_io_error
+    mov byte ptr [disk_drive], 0x80
+    mov ax, word ptr [install_lba]
+    call disk_write_lba
+    jc handle_install_io_error
+    inc word ptr [install_lba]
+    dec word ptr [install_sector_count]
+    jnz handle_install_kernel_loop
+
+    mov byte ptr [disk_drive], 0x80
+    push es
+    xor ax, ax
+    mov es, ax
+    mov si, OFFSET FLAT:install_boot_buffer
+    mov di, OFFSET FLAT:io_buffer
+    mov cx, 256
+    cld
+    rep movsw
+    pop es
+    xor ax, ax
+    call disk_write_lba
+    jc handle_install_io_error
+
+    call fs_init_current
+    mov si, OFFSET FLAT:install_success_message
+    call puts
+    ret
+handle_install_bad_volume_restore:
+handle_install_bad_volume:
+    call fs_init_current
+    mov si, OFFSET FLAT:install_bad_volume_message
+    call puts
+    ret
+handle_install_io_error:
+    call fs_init_current
+    jmp handle_disk_error
+
 handle_mkdir_md:
     mov byte ptr [file_command_length], 2
     jmp handle_mkdir_common
 handle_mkdir_mkdir:
     mov byte ptr [file_command_length], 5
 handle_mkdir_common:
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_buf
@@ -1335,10 +1654,22 @@ handle_mkdir_common:
     mov word ptr [io_buffer + 58], ax
 
     mov ax, word ptr [new_directory_cluster]
-    sub ax, 2
-    add ax, FAT12_DATA_LBA
+    call cluster_to_lba
+    mov word ptr [dir_io_lba], ax
     call disk_write_lba
     jc handle_mkdir_rollback
+    cmp word ptr [fs_sectors_per_cluster], 1
+    je handle_mkdir_cluster_written
+    mov di, OFFSET FLAT:io_buffer
+    xor ax, ax
+    mov cx, 256
+    cld
+    rep stosw
+    mov ax, word ptr [dir_io_lba]
+    inc ax
+    call disk_write_lba
+    jc handle_mkdir_rollback
+handle_mkdir_cluster_written:
 
     mov di, word ptr [file_entry_ptr]
     mov cx, 32
@@ -1377,7 +1708,7 @@ handle_rmdir_rd:
 handle_rmdir_rmdir:
     mov byte ptr [file_command_length], 5
 handle_rmdir_common:
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_buf
@@ -1406,7 +1737,7 @@ handle_rmdir_common:
     mov ax, word ptr [di + 26]
     cmp ax, 2
     jb handle_file_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja handle_file_corrupt
     mov word ptr [rd_target_cluster], ax
     mov byte ptr [cwd_scan_index], 0
@@ -1467,16 +1798,17 @@ directory_is_empty:
     mov ax, word ptr [rd_target_cluster]
     cmp ax, 2
     jb directory_is_empty_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja directory_is_empty_corrupt
     mov word ptr [dir_scan_cluster], ax
-    mov word ptr [dir_scan_steps], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [dir_scan_steps], ax
 directory_is_empty_cluster:
     mov ax, word ptr [dir_scan_cluster]
     call directory_load_cluster
     jc directory_is_empty_disk_error
     mov di, OFFSET FLAT:dir_buffer
-    mov cx, FAT12_DIR_ENTRIES_PER_CLUSTER
+    mov cx, word ptr [fs_entries_per_cluster]
 directory_is_empty_entry:
     cmp byte ptr [di], 0
     je directory_is_empty_done
@@ -1497,7 +1829,7 @@ directory_is_empty_next:
     jae directory_is_empty_done
     cmp ax, 2
     jb directory_is_empty_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja directory_is_empty_corrupt
     mov word ptr [dir_scan_cluster], ax
     dec word ptr [dir_scan_steps]
@@ -1517,7 +1849,7 @@ handle_type:
 handle_cat:
     mov byte ptr [file_command_length], 3
 handle_type_common:
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_raw_buf
@@ -1546,11 +1878,13 @@ handle_type_common:
     mov di, word ptr [file_entry_ptr]
     mov ax, word ptr [di + 26]
     mov word ptr [file_cluster], ax
+    mov word ptr [file_cluster_sector], 0
     mov ax, word ptr [di + 28]
     mov word ptr [file_remaining_low], ax
     mov ax, word ptr [di + 30]
     mov word ptr [file_remaining_high], ax
-    mov word ptr [file_chain_steps], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [file_chain_steps], ax
     mov ax, word ptr [file_remaining_low]
     or ax, word ptr [file_remaining_high]
     jz handle_type_empty
@@ -1561,7 +1895,7 @@ handle_type_read_cluster:
     mov ax, word ptr [file_cluster]
     cmp ax, 2
     jb handle_file_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja handle_file_corrupt
 
     cmp word ptr [file_remaining_high], 0
@@ -1575,8 +1909,8 @@ handle_type_full_sector:
     mov word ptr [file_sector_bytes], 512
 handle_type_read_sector:
     mov ax, word ptr [file_cluster]
-    sub ax, 2
-    add ax, FAT12_DATA_LBA
+    call cluster_to_lba
+    add ax, word ptr [file_cluster_sector]
     call disk_read_lba
     jc handle_disk_error
 
@@ -1607,13 +1941,21 @@ handle_type_print_char:
     or ax, word ptr [file_remaining_high]
     jz handle_type_done
 
+    mov ax, word ptr [file_cluster_sector]
+    inc ax
+    cmp ax, word ptr [fs_sectors_per_cluster]
+    jae handle_type_next_cluster
+    mov word ptr [file_cluster_sector], ax
+    jmp handle_type_read_cluster
+handle_type_next_cluster:
+    mov word ptr [file_cluster_sector], 0
     mov ax, word ptr [file_cluster]
     call fat_get
     cmp ax, FAT12_EOC_MIN
     jae handle_file_corrupt
     cmp ax, 2
     jb handle_file_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja handle_file_corrupt
     mov word ptr [file_cluster], ax
     dec word ptr [file_chain_steps]
@@ -1627,7 +1969,7 @@ handle_type_done:
 
 handle_write:
     mov byte ptr [file_command_length], 5
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_raw_buf
@@ -1688,8 +2030,19 @@ handle_write_copy_done:
     call allocate_cluster
     jc handle_disk_full
     mov word ptr [file_cluster], ax
-    sub ax, 2
-    add ax, FAT12_DATA_LBA
+    call cluster_to_lba
+    mov word ptr [dir_io_lba], ax
+    call disk_write_lba
+    jc handle_write_rollback
+    cmp word ptr [fs_sectors_per_cluster], 1
+    je handle_write_update_entry
+    mov di, OFFSET FLAT:io_buffer
+    xor ax, ax
+    mov cx, 256
+    cld
+    rep stosw
+    mov ax, word ptr [dir_io_lba]
+    inc ax
     call disk_write_lba
     jc handle_write_rollback
 
@@ -1737,7 +2090,7 @@ handle_write_rollback:
 
 handle_delete:
     mov byte ptr [file_command_length], 3
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_raw_buf
@@ -1777,7 +2130,7 @@ handle_delete:
 
 handle_copy:
     mov byte ptr [file_command_length], 4
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_buf
@@ -1790,6 +2143,8 @@ handle_copy:
     cmp byte ptr [path_error], 0
     jne handle_path_error
     mov word ptr [copy_dest_input_ptr], si
+    mov al, byte ptr [path_target_drive]
+    mov byte ptr [copy_src_drive], al
     mov ax, word ptr [path_result_parent]
     mov word ptr [copy_src_parent], ax
     mov word ptr [dir_search_cluster], ax
@@ -1818,6 +2173,9 @@ handle_copy:
     mov si, word ptr [copy_dest_input_ptr]
     mov byte ptr [path_mode], 0
     call path_resolve
+    mov al, byte ptr [path_target_drive]
+    cmp al, byte ptr [copy_src_drive]
+    jne handle_cross_drive_unsupported
     cmp byte ptr [path_error], 0
     je handle_copy_destination_file_path
     cmp byte ptr [path_trailing_separator], 1
@@ -1825,6 +2183,9 @@ handle_copy:
     mov si, word ptr [copy_dest_input_ptr]
     mov byte ptr [path_mode], 1
     call path_resolve
+    mov al, byte ptr [path_target_drive]
+    cmp al, byte ptr [copy_src_drive]
+    jne handle_cross_drive_unsupported
     cmp byte ptr [path_error], 0
     jne handle_path_error
     mov ax, word ptr [path_result_cluster]
@@ -1853,7 +2214,7 @@ handle_copy_find_destination:
     mov ax, word ptr [di + 26]
     cmp ax, 2
     jb handle_file_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja handle_file_corrupt
     mov word ptr [copy_dest_parent], ax
     mov si, OFFSET FLAT:copy_src_name
@@ -1953,7 +2314,8 @@ copy_file_chain:
     mov word ptr [copy_remaining_low], ax
     mov ax, word ptr [copy_src_size_high]
     mov word ptr [copy_remaining_high], ax
-    mov word ptr [copy_chain_steps], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [copy_chain_steps], ax
     mov ax, word ptr [copy_remaining_low]
     or ax, word ptr [copy_remaining_high]
     jz copy_file_chain_done
@@ -1963,7 +2325,7 @@ copy_file_chain_cluster:
     mov ax, word ptr [copy_src_cluster]
     cmp ax, 2
     jb copy_file_chain_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja copy_file_chain_corrupt
     call allocate_cluster
     jc copy_file_chain_full
@@ -1978,34 +2340,44 @@ copy_file_chain_link:
     call fat_set
 copy_file_chain_read:
     mov ax, word ptr [copy_src_cluster]
-    sub ax, 2
-    add ax, FAT12_DATA_LBA
+    call cluster_to_lba
+    mov word ptr [copy_src_lba], ax
+    mov ax, word ptr [copy_new_cluster]
+    call cluster_to_lba
+    mov word ptr [copy_dest_lba], ax
+    mov word ptr [copy_sector_index], 0
+copy_file_chain_sector:
+    mov ax, word ptr [copy_src_lba]
+    add ax, word ptr [copy_sector_index]
     call disk_read_lba
     jc copy_file_chain_disk_error
-    mov ax, word ptr [copy_new_cluster]
-    sub ax, 2
-    add ax, FAT12_DATA_LBA
+    mov ax, word ptr [copy_dest_lba]
+    add ax, word ptr [copy_sector_index]
     call disk_write_lba
     jc copy_file_chain_disk_error
-    mov ax, word ptr [copy_remaining_high]
-    test ax, ax
-    jnz copy_file_chain_more
-    cmp word ptr [copy_remaining_low], 512
+    inc word ptr [copy_sector_index]
+    mov ax, word ptr [copy_sector_index]
+    cmp ax, word ptr [fs_sectors_per_cluster]
+    jb copy_file_chain_sector
+
+    mov ax, word ptr [fs_sectors_per_cluster]
+    shl ax, 9
+    cmp word ptr [copy_remaining_high], 0
+    jne copy_file_chain_more
+    cmp word ptr [copy_remaining_low], ax
     jbe copy_file_chain_done
 copy_file_chain_more:
-    mov ax, word ptr [copy_remaining_low]
-    sub ax, 512
-    mov word ptr [copy_remaining_low], ax
-    mov ax, word ptr [copy_remaining_high]
-    sbb ax, 0
-    mov word ptr [copy_remaining_high], ax
+    mov ax, word ptr [fs_sectors_per_cluster]
+    shl ax, 9
+    sub word ptr [copy_remaining_low], ax
+    sbb word ptr [copy_remaining_high], 0
     mov ax, word ptr [copy_src_cluster]
     call fat_get
     cmp ax, FAT12_EOC_MIN
     jae copy_file_chain_corrupt
     cmp ax, 2
     jb copy_file_chain_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja copy_file_chain_corrupt
     mov word ptr [copy_src_cluster], ax
     mov ax, word ptr [copy_new_cluster]
@@ -2027,7 +2399,7 @@ copy_file_chain_corrupt:
 
 handle_ren:
     mov byte ptr [file_command_length], 3
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov si, OFFSET FLAT:input_buf
@@ -2040,6 +2412,8 @@ handle_ren:
     cmp byte ptr [path_error], 0
     jne handle_path_error
     mov word ptr [rename_dest_input_ptr], si
+    mov al, byte ptr [path_target_drive]
+    mov byte ptr [rename_source_drive], al
     mov ax, word ptr [path_result_parent]
     mov word ptr [rename_source_parent], ax
     mov word ptr [dir_search_cluster], ax
@@ -2072,6 +2446,8 @@ handle_ren_check_destination_path:
     inc si
     jmp handle_ren_check_destination_path
 handle_ren_short_destination:
+    mov al, byte ptr [rename_source_drive]
+    mov byte ptr [path_target_drive], al
     mov si, word ptr [rename_dest_input_ptr]
     call parse_filename
     cmp byte ptr [filename_valid], 1
@@ -2083,6 +2459,9 @@ handle_ren_full_destination:
     mov si, word ptr [rename_dest_input_ptr]
     mov byte ptr [path_mode], 0
     call path_resolve
+    mov al, byte ptr [path_target_drive]
+    cmp al, byte ptr [rename_source_drive]
+    jne handle_cross_drive_unsupported
     cmp byte ptr [path_error], 0
     jne handle_path_error
     mov ax, word ptr [path_result_parent]
@@ -2139,6 +2518,11 @@ handle_ren_same_name:
     call puts
     ret
 
+handle_cross_drive_unsupported:
+    mov si, OFFSET FLAT:cross_drive_unsupported_message
+    call puts
+    ret
+
 handle_two_path_usage:
     mov si, OFFSET FLAT:two_path_usage
     call puts
@@ -2147,7 +2531,7 @@ handle_two_path_usage:
 # Load a DOS-style COM image into its own 64 KiB segment and transfer control.
 # Dispatch has already parsed filename_buf and saved the optional command tail.
 handle_com:
-    call fs_init
+    # dispatch already selected and loaded the drive named by path_result.
     cmp byte ptr [fs_ready], 1
     jne handle_fs_unavailable
     mov ax, word ptr [path_result_parent]
@@ -2165,6 +2549,7 @@ handle_com:
     jnz handle_is_directory
     mov ax, word ptr [di + 26]
     mov word ptr [file_cluster], ax
+    mov word ptr [file_cluster_sector], 0
     mov ax, word ptr [di + 28]
     mov word ptr [file_remaining_low], ax
     mov ax, word ptr [di + 30]
@@ -2186,14 +2571,15 @@ handle_com:
     rep stosw
 
     mov di, COM_LOAD_OFFSET
-    mov word ptr [file_chain_steps], FAT12_CLUSTER_COUNT
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [file_chain_steps], ax
 handle_com_load_cluster:
     cmp word ptr [file_chain_steps], 0
     je handle_com_file_corrupt
     mov ax, word ptr [file_cluster]
     cmp ax, 2
     jb handle_com_file_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja handle_com_file_corrupt
 
     cmp word ptr [file_remaining_low], 512
@@ -2205,8 +2591,8 @@ handle_com_full_sector:
     mov word ptr [file_sector_bytes], 512
 handle_com_read_sector:
     mov ax, word ptr [file_cluster]
-    sub ax, 2
-    add ax, FAT12_DATA_LBA
+    call cluster_to_lba
+    add ax, word ptr [file_cluster_sector]
     call disk_read_lba
     jc handle_com_disk_error
 
@@ -2219,13 +2605,21 @@ handle_com_read_sector:
     test ax, ax
     jz handle_com_loaded
 
+    mov ax, word ptr [file_cluster_sector]
+    inc ax
+    cmp ax, word ptr [fs_sectors_per_cluster]
+    jae handle_com_next_cluster
+    mov word ptr [file_cluster_sector], ax
+    jmp handle_com_load_cluster
+handle_com_next_cluster:
+    mov word ptr [file_cluster_sector], 0
     mov ax, word ptr [file_cluster]
     call fat_get
     cmp ax, FAT12_EOC_MIN
     jae handle_com_file_corrupt
     cmp ax, 2
     jb handle_com_file_corrupt
-    cmp ax, FAT12_MAX_CLUSTER
+    cmp ax, word ptr [fs_max_cluster]
     ja handle_com_file_corrupt
     mov word ptr [file_cluster], ax
     dec word ptr [file_chain_steps]

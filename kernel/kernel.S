@@ -12,6 +12,14 @@ _start:
     mov ss, ax
     mov sp, 0x7000
     mov byte ptr [disk_drive], dl
+    mov byte ptr [boot_bios_drive], dl
+    cmp dl, 0x80
+    jb boot_drive_is_floppy
+    mov byte ptr [current_drive], 1
+    jmp boot_drive_selected
+boot_drive_is_floppy:
+    mov byte ptr [current_drive], 0
+boot_drive_selected:
     cld
     sti
 
@@ -503,6 +511,29 @@ dispatch:
     jnz handle_halt
 
     mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_drive_a
+    call string_equals
+    test al, al
+    jnz handle_drive_a
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_drive_c
+    call string_equals
+    test al, al
+    jnz handle_drive_c
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_install
+    call string_equals
+    test al, al
+    jnz handle_install_usage
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:prefix_install
+    call starts_with
+    test al, al
+    jnz handle_install
+
+    mov si, OFFSET FLAT:input_buf
     mov di, OFFSET FLAT:kw_dir
     call string_equals
     test al, al
@@ -668,7 +699,7 @@ dispatch:
     jnz handle_color
 
     # A path to a valid 8.3 .COM file can be entered directly at the prompt.
-    call fs_init
+    call fs_init_current
     cmp byte ptr [fs_ready], 1
     jne dispatch_unknown
     mov si, OFFSET FLAT:input_raw_buf
@@ -972,9 +1003,9 @@ welcome_line1:
 welcome_line2:
     .asciz "  VGA text console (80x25) | BIOS keyboard and clock.\r\n"
 welcome_line3:
-    .asciz "  FAT12 A: directories and files; type NAME.COM to run a program.\r\n"
+    .asciz "  FAT12 A:/C: files; type NAME.COM to run a program.\r\n"
 welcome_fs_ready:
-    .asciz "  FAT12 volume mounted: A: (read/write).\r\n"
+    .asciz "  FAT12 boot volume mounted (read/write).\r\n"
 welcome_fs_unavailable_message:
     .asciz "  FAT12 volume unavailable; file commands disabled.\r\n"
 welcome_line4:
@@ -991,6 +1022,9 @@ kw_clear:  .asciz "CLEAR"
 kw_cls:    .asciz "CLS"
 kw_reboot: .asciz "REBOOT"
 kw_halt:   .asciz "HALT"
+kw_drive_a: .asciz "A:"
+kw_drive_c: .asciz "C:"
+kw_install: .asciz "INSTALL"
 kw_dir:    .asciz "DIR"
 kw_ls:     .asciz "LS"
 kw_type:   .asciz "TYPE"
@@ -1021,6 +1055,7 @@ prefix_copy:  .asciz "COPY "
 prefix_ren:   .asciz "REN "
 prefix_echo:  .asciz "ECHO "
 prefix_color: .asciz "COLOR "
+prefix_install: .asciz "INSTALL "
 kw_cyan:   .asciz "CYAN"
 kw_green:  .asciz "GREEN"
 kw_amber:  .asciz "AMBER"
@@ -1030,7 +1065,7 @@ kw_red:    .asciz "RED"
 help_title:
     .asciz "Available commands:\r\n"
 help_line1:
-    .asciz "  CD [path]         Show or change the current directory.\r\n"
+    .asciz "  A:/C: drive; CD [path] changes the current directory.\r\n"
 help_line2:
     .asciz "  MD path / RD path Create or remove an empty directory.\r\n"
 help_line3:
@@ -1046,9 +1081,9 @@ help_line7:
 help_line8:
     .asciz "  WRITE path text   Save or replace a text file.\r\n"
 help_line9:
-    .asciz "  NAME.COM          Run a 16-bit COM program from A:.\r\n"
+    .asciz "  NAME.COM          Run a 16-bit COM program from either drive.\r\n"
 help_line10:
-    .asciz "  HELP              Show this command list.\r\n"
+    .asciz "  INSTALL C:        Install boot code/kernel on prepared C:.\r\n"
 help_line11:
     .asciz "  VER, INFO, ABOUT  About this OS and its build.\r\n"
 help_line12:
@@ -1056,13 +1091,13 @@ help_line12:
 help_line13:
     .asciz "  ECHO / COLOR      Print text or change console color.\r\n"
 help_line14:
-    .asciz "  CLEAR/CLS, REBOOT, HALT. Paths use 8.3 names on A:.\r\n"
+    .asciz "  CLEAR/CLS, REBOOT, HALT. Paths use FAT12 8.3 names.\r\n"
 about_line1:
     .asciz "MYSCREEN is a small, bootable x86 operating system written in assembly.\r\n"
 about_line2:
     .asciz "It boots through the PC BIOS and runs its kernel in 16-bit real mode.\r\n"
 about_line3:
-    .asciz "FAT12 A: directories, 8.3 files, and DOS-style COM programs are supported.\r\n"
+    .asciz "FAT12 A:/C: files, directories, and DOS-style COM programs are supported.\r\n"
 version_prefix:
     .asciz "MYSCREEN OS version "
 version_suffix:
@@ -1076,9 +1111,9 @@ info_line3:
 info_line4:
     .asciz "Input: BIOS keyboard; clock: BIOS real-time clock.\r\n"
 info_fs_ready:
-    .asciz "Filesystem: FAT12 floppy A: read/write enabled.\r\n"
+    .asciz "Filesystem: FAT12 A: floppy and C: hard disk support enabled.\r\n"
 info_fs_unavailable_message:
-    .asciz "Filesystem: FAT12 floppy A: unavailable.\r\n"
+    .asciz "Filesystem: selected FAT12 volume is unavailable.\r\n"
 dir_heading:
     .asciz "Directory of "
 dir_entry_suffix:
@@ -1092,7 +1127,7 @@ directory_created_prefix:
 directory_removed_prefix:
     .asciz "Removed directory: "
 directory_usage:
-    .asciz "Use CD [path], MD path, or RD path. Paths use 8.3 names on A:.\r\n"
+    .asciz "Use CD [path], MD path, or RD path. Paths use FAT12 8.3 names.\r\n"
 two_path_usage:
     .asciz "Use COPY source destination or REN oldname newname.\r\n"
 file_usage:
@@ -1102,15 +1137,15 @@ program_empty_message:
 program_too_large_message:
     .asciz "COM program exceeds MYSCREEN's 60 KiB limit.\r\n"
 fs_unavailable_message:
-    .asciz "FAT12 filesystem unavailable on drive A.\r\n"
+    .asciz "Selected FAT12 filesystem is unavailable.\r\n"
 bad_filename_message:
     .asciz "Use a valid 8.3 name, for example NOTE.TXT.\r\n"
 bad_path_message:
-    .asciz "Invalid path. Use A:\\, backslash or slash separators, and 8.3 names.\r\n"
+    .asciz "Invalid path. Use A:\\ or C:\\, separators, and 8.3 names.\r\n"
 path_not_found_message:
-    .asciz "Path not found or not a directory on A:.\r\n"
+    .asciz "Path not found or not a directory.\r\n"
 file_not_found_message:
-    .asciz "File not found on A:.\r\n"
+    .asciz "File not found.\r\n"
 file_exists_message:
     .asciz "A file or directory with that name already exists.\r\n"
 not_a_file_message:
@@ -1123,26 +1158,34 @@ directory_current_message:
     .asciz "Cannot remove the current directory or one of its parents.\r\n"
 rename_same_directory_message:
     .asciz "REN can only rename within the same directory.\r\n"
+cross_drive_unsupported_message:
+    .asciz "Cross-drive COPY/REN is not supported; no changes made.\r\n"
+install_usage_message:
+    .asciz "Usage: INSTALL C: (target must be a prepared 4 MiB FAT12 volume).\r\n"
+install_bad_volume_message:
+    .asciz "C: is unavailable or does not have the required FAT12 layout.\r\n"
+install_success_message:
+    .asciz "Installed MYSCREEN boot code and kernel on C:; BPB and files preserved.\r\n"
 copy_same_file_message:
     .asciz "Source and destination are the same file; nothing copied.\r\n"
 rename_same_name_message:
     .asciz "Source and destination names are identical.\r\n"
 file_disk_error_message:
-    .asciz "Disk A read/write failed.\r\n"
+    .asciz "Disk read/write failed.\r\n"
 directory_full_message:
-    .asciz "Directory on A: is full.\r\n"
+    .asciz "Directory is full.\r\n"
 disk_full_message:
-    .asciz "No free clusters on disk A:.\r\n"
+    .asciz "No free clusters on this volume.\r\n"
 file_too_long_message:
     .asciz "Text is too long for one WRITE command.\r\n"
 file_corrupt_message:
     .asciz "The FAT12 file chain is invalid.\r\n"
 file_saved_prefix:
-    .asciz "Saved on A: "
+    .asciz "Saved: "
 file_deleted_prefix:
-    .asciz "Deleted from A: "
+    .asciz "Deleted: "
 file_copied_prefix:
-    .asciz "Copied to A: "
+    .asciz "Copied: "
 file_renamed_prefix:
     .asciz "Renamed to "
 dot_name:
@@ -1174,9 +1217,30 @@ input_raw_buf: .space 128, 0
 time_buf:      .space 9, 0
 
 disk_drive: .byte 0
+boot_bios_drive: .byte 0
+current_drive: .byte 0
+fs_loaded_drive: .byte 0xFF
 fs_ready: .byte 0
+path_drive_explicit: .byte 0
+path_target_drive: .byte 0
+path_print_drive: .byte 0
+fs_media_descriptor: .byte 0
 io_function: .byte 0
 io_retries: .byte 0
+fs_fat1_lba: .word 0
+fs_fat2_lba: .word 0
+fs_fat_sectors: .word 0
+fs_root_lba: .word 0
+fs_data_lba: .word 0
+fs_cluster_count: .word 0
+fs_max_cluster: .word 0
+fs_sectors_per_cluster: .word 0
+fs_entries_per_cluster: .word 0
+fs_lba: .word 0
+fs_sector_count: .word 0
+io_lba: .word 0
+disk_packet: .byte 0x10, 0
+              .word 1, 0, 0, 1, 0, 0, 0
 filename_valid: .byte 0
 filename_base_len: .byte 0
 filename_ext_len: .byte 0
@@ -1206,12 +1270,10 @@ dir_empty_result: .byte 0
 copy_dest_exists: .byte 0
 copy_error: .byte 0
 
-io_lba: .word 0
-fs_lba: .word 0
-fs_sector_count: .word 0
 scan_cluster: .word 0
 clusters_to_scan: .word 0
 file_cluster: .word 0
+file_cluster_sector: .word 0
 old_file_cluster: .word 0
 chain_cluster: .word 0
 chain_next: .word 0
@@ -1236,6 +1298,8 @@ free_entry_offset: .word 0
 dir_parent_tail: .word 0
 dir_new_cluster: .word 0
 dir_io_cluster: .word 0
+dir_io_lba: .word 0
+dir_io_sector_index: .word 0
 path_result_parent: .word 0
 path_result_cluster: .word 0
 path_scan_ptr: .word 0
@@ -1258,8 +1322,16 @@ copy_new_cluster: .word 0
 copy_remaining_low: .word 0
 copy_remaining_high: .word 0
 copy_chain_steps: .word 0
+copy_src_lba: .word 0
+copy_dest_lba: .word 0
+copy_sector_index: .word 0
+copy_src_drive: .byte 0
 rename_dest_input_ptr: .word 0
 rename_source_parent: .word 0
+rename_source_drive: .byte 0
+install_lba: .word 0
+install_sector_count: .word 0
+install_boot_buffer: .space 512, 0
 program_args_ptr: .word 0
 program_saved_ss: .word 0
 program_saved_sp: .word 0
@@ -1278,6 +1350,6 @@ cwd_clusters: .space MAX_PATH_DEPTH * 2, 0
 path_work_names: .space MAX_PATH_DEPTH * 11, 0
 cwd_names: .space MAX_PATH_DEPTH * 11, 0
 io_buffer: .space 512, 0
-dir_buffer: .space 512, 0
-fat_buffer: .space 4608, 0
+dir_buffer: .space 2 * 512, 0
+fat_buffer: .space 12 * 512, 0
 root_buffer: .space 7168, 0

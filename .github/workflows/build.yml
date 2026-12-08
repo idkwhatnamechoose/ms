@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    name: Build floppy image
+    name: "Build FAT12 A: and C: images"
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
@@ -28,46 +28,85 @@ jobs:
       - name: Build MYSCREEN
         run: make clean all
 
-      - name: Validate image
+      - name: "Validate A: and C: image layouts"
         run: |
-          test "$(wc -c < build/myscreen.img)" -eq 1474560
           python3 - <<'PY'
           from pathlib import Path
 
-          image = Path("build/myscreen.img").read_bytes()
+          sector = 512
           boot = Path("build/boot.bin").read_bytes()
           kernel = Path("build/kernel.bin").read_bytes()
-          assert len(boot) == 512
-          assert boot[510:512] == b"\x55\xaa"
-          assert len(kernel) <= 64 * 512
-          assert image[:512] == boot
-          assert image[512:512 + len(kernel)] == kernel
-          assert int.from_bytes(boot[14:16], "little") == 65
-          assert int.from_bytes(boot[22:24], "little") == 9
-          fat1 = 65 * 512
-          fat2 = 74 * 512
-          root = 83 * 512
-          data_lba = 97
-          assert image[fat1:fat1 + 3] == b"\xF0\xFF\xFF"
-          assert image[fat2:fat2 + 3] == b"\xF0\xFF\xFF"
-          fat = image[fat1:fat1 + 9 * 512]
-          assert fat == image[fat2:fat2 + 9 * 512]
-          root_data = image[root:data_lba * 512]
-          entry = root_data[:32]
-          assert entry[:11] == b"HELLO   COM"
-          assert entry[11] == 0x20
-          cluster = int.from_bytes(entry[26:28], "little")
-          size = int.from_bytes(entry[28:32], "little")
-          program = Path("build/HELLO.COM").read_bytes()
-          assert cluster >= 2 and size == len(program) > 0
-          fat_offset = cluster + cluster // 2
-          fat_pair = int.from_bytes(fat[fat_offset:fat_offset + 2], "little")
-          fat_value = (fat_pair >> 4) & 0x0FFF if cluster & 1 else fat_pair & 0x0FFF
-          assert fat_value >= 0x0FF8
-          data_offset = (data_lba + cluster - 2) * 512
-          assert image[data_offset:data_offset + size] == program
-          assert not any(root_data[32:])
-          print("FAT12 layout, HELLO.COM entry/data, and boot signature are valid.")
+          hello = Path("build/HELLO.COM").read_bytes()
+          floppy = Path("build/myscreen.img").read_bytes()
+          hard_disk = Path("build/myscreen-c.img").read_bytes()
+
+          assert len(boot) == sector and boot[510:512] == b"\x55\xaa"
+          assert len(kernel) <= 64 * sector
+          assert len(floppy) == 1_474_560
+          assert len(hard_disk) == 4_194_304
+          assert floppy[:512] == boot
+          assert floppy[512:512 + len(kernel)] == kernel
+          assert hard_disk[:3] == boot[:3]
+          assert hard_disk[62:512] == boot[62:512]
+          assert hard_disk[512:512 + len(kernel)] == kernel
+
+          def u16(data, offset):
+              return int.from_bytes(data[offset:offset + 2], "little")
+
+          def check_volume(image, *, spc, total, media, fat2_lba, fat_sectors, root_lba, data_lba):
+              bpb = image[:512]
+              assert u16(bpb, 11) == 512
+              assert bpb[13] == spc
+              assert u16(bpb, 14) == 65
+              assert bpb[16] == 2
+              assert u16(bpb, 17) == 224
+              assert u16(bpb, 19) == total
+              assert bpb[21] == media
+              assert u16(bpb, 22) == fat_sectors
+              assert bpb[510:512] == b"\x55\xaa"
+
+              fat1 = image[65 * sector:(65 + fat_sectors) * sector]
+              fat2 = image[fat2_lba * sector:(fat2_lba + fat_sectors) * sector]
+              assert fat1 == fat2
+              assert fat1[:3] == bytes((media, 0xFF, 0xFF))
+
+              root_start = root_lba * sector
+              root = image[root_start:(root_lba + 14) * sector]
+              entry = root[:32]
+              assert entry[:11] == b"HELLO   COM"
+              assert entry[11] == 0x20
+              cluster = int.from_bytes(entry[26:28], "little")
+              size = int.from_bytes(entry[28:32], "little")
+              assert cluster >= 2 and size == len(hello) > 0
+              fat_offset = cluster + cluster // 2
+              packed = int.from_bytes(fat1[fat_offset:fat_offset + 2], "little")
+              value = (packed >> 4) & 0x0FFF if cluster & 1 else packed & 0x0FFF
+              assert value >= 0x0FF8
+              data_offset = (data_lba + (cluster - 2) * spc) * sector
+              assert image[data_offset:data_offset + size] == hello
+              assert not any(root[32:])
+
+          check_volume(
+              floppy,
+              spc=1,
+              total=2880,
+              media=0xF0,
+              fat2_lba=74,
+              fat_sectors=9,
+              root_lba=83,
+              data_lba=97,
+          )
+          check_volume(
+              hard_disk,
+              spc=2,
+              total=8192,
+              media=0xF8,
+              fat2_lba=77,
+              fat_sectors=12,
+              root_lba=89,
+              data_lba=103,
+          )
+          print("FAT12 A:/C: geometry, FAT copies, HELLO.COM, and boot sectors are valid.")
           PY
 
       - name: Install emulator test dependency
@@ -75,11 +114,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/myscreen-test-venv"
           "$RUNNER_TEMP/myscreen-test-venv/bin/pip" install --disable-pip-version-check -r requirements-test.txt
 
-      - name: Exercise FAT12 directory and path commands
+      - name: Exercise FAT12 filesystems, install, and boot paths
         run: |
           "$RUNNER_TEMP/myscreen-test-venv/bin/python" tests/test_fs_emulator.py
 
-      - name: Boot image in QEMU
+      - name: "Boot A: image in QEMU"
         run: |
           set +e
           timeout 5s qemu-system-i386 \
@@ -92,14 +131,34 @@ jobs:
           qemu_status=$?
           set -e
           if [ "$qemu_status" -ne 124 ]; then
-            echo "QEMU exited before the booted shell timed out (status $qemu_status)." >&2
+            echo "QEMU exited before the A: shell timed out (status $qemu_status)." >&2
             exit 1
           fi
 
-      - name: Upload bootable floppy image
+      - name: "Boot C: image in QEMU through EDD/LBA"
+        run: |
+          set +e
+          timeout 5s qemu-system-i386 \
+            -machine accel=tcg \
+            -m 16M \
+            -drive file=build/myscreen.img,format=raw,if=floppy \
+            -drive file=build/myscreen-c.img,format=raw,if=ide,index=0 \
+            -boot order=c \
+            -display none -monitor none -serial none \
+            -no-reboot -no-shutdown
+          qemu_status=$?
+          set -e
+          if [ "$qemu_status" -ne 124 ]; then
+            echo "QEMU exited before the C: shell timed out (status $qemu_status)." >&2
+            exit 1
+          fi
+
+      - name: Upload bootable disk images
         uses: actions/upload-artifact@v7
         with:
           name: myscreen-os-${{ github.sha }}
-          path: build/myscreen.img
+          path: |
+            build/myscreen.img
+            build/myscreen-c.img
           if-no-files-found: error
           retention-days: 30
