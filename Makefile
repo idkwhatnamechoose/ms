@@ -7,9 +7,12 @@ BUILD := build
 PROGRAMS ?= $(BUILD)/HELLO.COM
 PROGRAM_FLAGS = $(foreach program,$(PROGRAMS),--program $(program))
 
-.PHONY: all run run-c clean
+.PHONY: all installer run run-c run-installer clean
 
-all: $(BUILD)/myscreen.img $(BUILD)/myscreen-c.img
+all: $(BUILD)/myscreen.img $(BUILD)/myscreen-c.img installer
+
+installer: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/myscreen-c.img $(BUILD)/SETUP.COM tools/make_install_set.py tools/mkimage.py
+	$(PYTHON) tools/make_install_set.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/myscreen-c.img $(BUILD)/SETUP.COM $(BUILD)/myscreen-install
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -38,6 +41,12 @@ $(BUILD)/hello.o: programs/hello.S | $(BUILD)
 $(BUILD)/HELLO.COM: $(BUILD)/hello.o programs/com.ld
 	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/hello.o
 
+$(BUILD)/setup.o: programs/setup.S | $(BUILD)
+	$(AS) --32 -o $@ $<
+
+$(BUILD)/SETUP.COM: $(BUILD)/setup.o programs/com.ld
+	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/setup.o
+
 $(BUILD)/myscreen.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(PROGRAMS) tools/mkimage.py
 	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $@ --volume A $(PROGRAM_FLAGS)
 
@@ -55,6 +64,12 @@ run-c: all
 		-drive file=$(BUILD)/myscreen.img,format=raw,if=floppy,index=0 \
 		-drive file=$(BUILD)/myscreen-c.img,format=raw,if=ide,index=0 \
 		-boot order=c
+
+run-installer: all
+	$(QEMU) -m 16M \
+		-drive file=$(BUILD)/myscreen-install-1.img,format=raw,if=floppy,index=0 \
+		-drive file=$(BUILD)/myscreen-c.img,format=raw,if=ide,index=0 \
+		-boot order=a
 
 clean:
 	rm -rf $(BUILD)

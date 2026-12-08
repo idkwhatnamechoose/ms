@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    name: "Build FAT12 A: and C: images"
+    name: "Build MYSCREEN and multi-floppy installer"
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
@@ -28,7 +28,7 @@ jobs:
       - name: Build MYSCREEN
         run: make clean all
 
-      - name: "Validate A: and C: image layouts"
+      - name: "Validate A:/C: layouts and 1.44 MiB installer disks"
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -106,7 +106,18 @@ jobs:
               root_lba=89,
               data_lba=103,
           )
-          print("FAT12 A:/C: geometry, FAT copies, HELLO.COM, and boot sectors are valid.")
+          install_disks = sorted(Path("build").glob("myscreen-install-*.img"))
+          assert len(install_disks) >= 2, "installer must contain multiple floppy images"
+          assert len(Path("build/SETUP.COM").read_bytes()) <= 0xF000
+          for install_disk in install_disks:
+              data = install_disk.read_bytes()
+              assert len(data) == 1_474_560, f"{install_disk} exceeds standard floppy size"
+              assert data[510:512] == b"\x55\xaa"
+              assert data[:512] == boot
+          print(
+              f"FAT12 A:/C: layouts are valid; {len(install_disks)} bootable installer disks "
+              "each fit within 1.44 MiB."
+          )
           PY
 
       - name: Install emulator test dependency
@@ -117,6 +128,28 @@ jobs:
       - name: Exercise FAT12 filesystems, install, and boot paths
         run: |
           "$RUNNER_TEMP/myscreen-test-venv/bin/python" tests/test_fs_emulator.py
+
+      - name: Exercise multi-floppy installer, confirmation, and verification
+        run: |
+          "$RUNNER_TEMP/myscreen-test-venv/bin/python" tests/test_install_emulator.py
+
+      - name: "Boot installer floppy in QEMU"
+        run: |
+          set +e
+          timeout 5s qemu-system-i386 \
+            -machine accel=tcg \
+            -m 16M \
+            -drive file=build/myscreen-install-1.img,format=raw,if=floppy \
+            -drive file=build/myscreen-c.img,format=raw,if=ide,index=0 \
+            -boot order=a \
+            -display none -monitor none -serial none \
+            -no-reboot -no-shutdown
+          qemu_status=$?
+          set -e
+          if [ "$qemu_status" -ne 124 ]; then
+            echo "QEMU exited before installer setup timed out (status $qemu_status)." >&2
+            exit 1
+          fi
 
       - name: "Boot A: image in QEMU"
         run: |
@@ -160,5 +193,6 @@ jobs:
           path: |
             build/myscreen.img
             build/myscreen-c.img
+            build/myscreen-install-*.img
           if-no-files-found: error
           retention-days: 30

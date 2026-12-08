@@ -15,11 +15,13 @@ from unicorn.x86_const import (
     UC_X86_REG_CH,
     UC_X86_REG_CL,
     UC_X86_REG_CS,
+    UC_X86_REG_CX,
     UC_X86_REG_DH,
     UC_X86_REG_DL,
     UC_X86_REG_DS,
     UC_X86_REG_EFLAGS,
     UC_X86_REG_ES,
+    UC_X86_REG_IP,
     UC_X86_REG_SI,
     UC_X86_REG_SP,
     UC_X86_REG_SS,
@@ -184,11 +186,22 @@ def run_shell(
     hard_disk_path: Path | None = None,
     boot_drive: int = 0x00,
     boot: bool = False,
+    floppy_media_paths: list[Path] | None = None,
 ) -> tuple[str, dict[str, int]]:
     paths = {0x00: floppy_path}
     if hard_disk_path is not None:
         paths[0x80] = hard_disk_path
-    disks = {drive: bytearray(path.read_bytes()) for drive, path in paths.items()}
+    if floppy_media_paths is not None:
+        if not floppy_media_paths or floppy_media_paths[0] != floppy_path:
+            raise AssertionError("floppy_media_paths must begin with the attached boot floppy")
+        floppy_media = [bytearray(path.read_bytes()) for path in floppy_media_paths]
+        disks = {0x00: floppy_media[0]}
+        for drive, path in paths.items():
+            if drive != 0:
+                disks[drive] = bytearray(path.read_bytes())
+    else:
+        floppy_media = None
+        disks = {drive: bytearray(path.read_bytes()) for drive, path in paths.items()}
     for drive, image in disks.items():
         expected = VOLUMES["A" if drive == 0 else "C"]["image_size"]
         if len(image) != expected:
@@ -214,7 +227,15 @@ def run_shell(
     uc.reg_write(UC_X86_REG_DL, boot_drive)
 
     keys = [ord(character) for command in commands for character in command + "\r"]
-    stats = {"chs_reads": 0, "chs_writes": 0, "edd_reads": 0, "edd_writes": 0}
+    stats = {
+        "chs_reads": 0,
+        "chs_writes": 0,
+        "edd_reads": 0,
+        "edd_writes": 0,
+        "media_swaps": 0,
+    }
+    key_enter_count = 0
+    media_index = 0
 
     def set_carry(machine: Uc, enabled: bool) -> None:
         flags = machine.reg_read(UC_X86_REG_EFLAGS)
@@ -244,7 +265,30 @@ def run_shell(
             machine.mem_write(address, bytes(disk[start : start + length]))
         return True
 
+    def invoke_guest_interrupt(machine: Uc, number: int) -> None:
+        vector = bytes(machine.mem_read(number * 4, 4))
+        offset = int.from_bytes(vector[0:2], "little")
+        segment = int.from_bytes(vector[2:4], "little")
+        if offset == 0 and segment == 0:
+            raise AssertionError(f"guest interrupt {number:#x} has no installed vector")
+        return_ip = machine.reg_read(UC_X86_REG_IP) & 0xFFFF
+        return_cs = machine.reg_read(UC_X86_REG_CS) & 0xFFFF
+        return_flags = machine.reg_read(UC_X86_REG_EFLAGS) & 0xFFFF
+        stack_segment = machine.reg_read(UC_X86_REG_SS) & 0xFFFF
+        stack_pointer = machine.reg_read(UC_X86_REG_SP) & 0xFFFF
+        for value in (return_flags, return_cs, return_ip):
+            stack_pointer = (stack_pointer - 2) & 0xFFFF
+            machine.mem_write(
+                (stack_segment << 4) + stack_pointer,
+                value.to_bytes(2, "little"),
+            )
+        machine.reg_write(UC_X86_REG_SP, stack_pointer)
+        machine.reg_write(UC_X86_REG_EFLAGS, return_flags & ~0x0300)
+        machine.reg_write(UC_X86_REG_CS, segment)
+        machine.reg_write(UC_X86_REG_IP, offset)
+
     def interrupt(machine: Uc, number: int, _user_data: object) -> None:
+        nonlocal key_enter_count, media_index
         flags = machine.reg_read(UC_X86_REG_EFLAGS)
         if number == 0x13:
             ax = machine.reg_read(UC_X86_REG_AX)
@@ -252,6 +296,16 @@ def run_shell(
             drive = machine.reg_read(UC_X86_REG_DL) & 0xFF
             if function == 0:
                 set_carry(machine, drive not in disks)
+                return
+            if function == 0x41:
+                bx = machine.reg_read(UC_X86_REG_BX) & 0xFFFF
+                if drive == 0x80 and bx == 0x55AA:
+                    machine.reg_write(UC_X86_REG_BX, 0xAA55)
+                    machine.reg_write(UC_X86_REG_CX, 1)
+                    machine.reg_write(UC_X86_REG_AX, (ax & 0x00FF) | 0x3000)
+                    set_carry(machine, False)
+                else:
+                    set_carry(machine, True)
                 return
             if function in (0x02, 0x03):
                 cylinder = machine.reg_read(UC_X86_REG_CH) & 0xFF
@@ -286,11 +340,21 @@ def run_shell(
                 return
             set_carry(machine, True)
             return
-        if number == 0x16:
+        if number in (0x20, 0x21):
+            invoke_guest_interrupt(machine, number)
+        elif number == 0x16:
             if keys:
+                key = keys.pop(0)
+                if key == 0x0D:
+                    key_enter_count += 1
+                    if floppy_media is not None and key_enter_count > 2:
+                        if media_index + 1 < len(floppy_media):
+                            media_index += 1
+                            disks[0x00] = floppy_media[media_index]
+                            stats["media_swaps"] += 1
                 machine.reg_write(
                     UC_X86_REG_AX,
-                    machine.reg_read(UC_X86_REG_AX) & 0xFF00 | keys.pop(0),
+                    machine.reg_read(UC_X86_REG_AX) & 0xFF00 | key,
                 )
             else:
                 machine.emu_stop()
@@ -308,8 +372,13 @@ def run_shell(
     uc.emu_start(start_address, 0x100000, count=500_000_000)
     if keys:
         raise AssertionError(f"shell did not consume all keyboard input ({len(keys)} keys remain)")
-    for drive, path in paths.items():
-        path.write_bytes(disks[drive])
+    if floppy_media is None:
+        floppy_path.write_bytes(disks[0x00])
+    else:
+        for path, image in zip(floppy_media_paths or [], floppy_media, strict=True):
+            path.write_bytes(image)
+    if hard_disk_path is not None:
+        hard_disk_path.write_bytes(disks[0x80])
     return screen_text(uc), stats
 
 

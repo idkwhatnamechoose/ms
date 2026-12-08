@@ -30,6 +30,7 @@ boot_drive_selected:
     call fs_init
     call clear_screen
     call draw_welcome
+    call maybe_autostart_setup
 
 shell_loop:
     # Keep the prompt cyan while preserving the user's selected text color.
@@ -85,6 +86,29 @@ welcome_fs_status_done:
     call puts
     mov si, OFFSET FLAT:welcome_blank
     call puts
+    ret
+
+# Installer floppies start SETUP.COM automatically after booting.
+maybe_autostart_setup:
+    cmp byte ptr [boot_bios_drive], 0
+    jne maybe_autostart_done
+    cmp byte ptr [fs_ready], 1
+    jne maybe_autostart_done
+    mov si, OFFSET FLAT:setup_com_name
+    mov di, OFFSET FLAT:filename_buf
+    mov cx, 11
+    cld
+    rep movsb
+    mov word ptr [dir_search_cluster], 0
+    call find_entry
+    cmp byte ptr [file_found], 1
+    jne maybe_autostart_done
+    mov word ptr [path_result_parent], 0
+    mov word ptr [program_args_ptr], OFFSET FLAT:empty_program_args
+    mov si, OFFSET FLAT:setup_autostart_message
+    call puts
+    call handle_com
+maybe_autostart_done:
     ret
 
 # Print a zero-terminated string at DS:SI. Preserves AX and SI.
@@ -532,6 +556,12 @@ dispatch:
     call starts_with
     test al, al
     jnz handle_install
+
+    mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_setup
+    call string_equals
+    test al, al
+    jnz handle_setup
 
     mov si, OFFSET FLAT:input_buf
     mov di, OFFSET FLAT:kw_dir
@@ -985,6 +1015,27 @@ halt_loop:
     hlt
     jmp halt_loop
 
+handle_setup:
+    call fs_init_current
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    mov si, OFFSET FLAT:setup_com_name
+    mov di, OFFSET FLAT:filename_buf
+    mov cx, 11
+    cld
+    rep movsb
+    mov word ptr [dir_search_cluster], 0
+    call find_entry
+    cmp byte ptr [file_found], 1
+    jne handle_setup_missing
+    mov word ptr [path_result_parent], 0
+    mov word ptr [program_args_ptr], OFFSET FLAT:empty_program_args
+    jmp handle_com
+handle_setup_missing:
+    mov si, OFFSET FLAT:setup_usage_message
+    call puts
+    ret
+
 .include "kernel/fs.inc"
 
 .section .rodata
@@ -1009,9 +1060,15 @@ welcome_fs_ready:
 welcome_fs_unavailable_message:
     .asciz "  FAT12 volume unavailable; file commands disabled.\r\n"
 welcome_line4:
-    .asciz "  Type HELP for commands, or ABOUT for project details.\r\n"
+    .asciz "  Installer floppies launch Setup automatically; type SETUP to rerun.\r\n"
 welcome_blank:
     .asciz "\r\n"
+setup_com_name:
+    .ascii "SETUP   COM"
+empty_program_args:
+    .asciz ""
+setup_autostart_message:
+    .asciz "Starting MYSCREEN Setup from installation media...\r\n"
 
 kw_help:   .asciz "HELP"
 kw_about:  .asciz "ABOUT"
@@ -1025,6 +1082,7 @@ kw_halt:   .asciz "HALT"
 kw_drive_a: .asciz "A:"
 kw_drive_c: .asciz "C:"
 kw_install: .asciz "INSTALL"
+kw_setup:  .asciz "SETUP"
 kw_dir:    .asciz "DIR"
 kw_ls:     .asciz "LS"
 kw_type:   .asciz "TYPE"
@@ -1083,7 +1141,7 @@ help_line8:
 help_line9:
     .asciz "  NAME.COM          Run a 16-bit COM program from either drive.\r\n"
 help_line10:
-    .asciz "  INSTALL C:        Install boot code/kernel on prepared C:.\r\n"
+    .asciz "  SETUP from disks; INSTALL C: updates boot/kernel and preserves files.\r\n"
 help_line11:
     .asciz "  VER, INFO, ABOUT  About this OS and its build.\r\n"
 help_line12:
@@ -1160,6 +1218,8 @@ rename_same_directory_message:
     .asciz "REN can only rename within the same directory.\r\n"
 cross_drive_unsupported_message:
     .asciz "Cross-drive COPY/REN is not supported; no changes made.\r\n"
+setup_usage_message:
+    .asciz "SETUP.COM is not on this disk. Boot the MYSCREEN installer floppy.\r\n"
 install_usage_message:
     .asciz "Usage: INSTALL C: (target must be a prepared 4 MiB FAT12 volume).\r\n"
 install_bad_volume_message:

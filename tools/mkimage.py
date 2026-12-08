@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build bootable MYSCREEN FAT12 floppy (A:) or small hard-disk (C:) images."""
+"""Build bootable MYSCREEN FAT12 A: or C: images with 8.3 files."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SECTOR_SIZE = 512
-RESERVED_SECTORS = 65  # boot sector plus 64 sectors reserved for the kernel
+RESERVED_SECTORS = 65
 KERNEL_LOAD_SECTORS = RESERVED_SECTORS - 1
 FAT_COUNT = 2
 ROOT_ENTRIES = 224
 MAX_KERNEL_SIZE = KERNEL_LOAD_SECTORS * SECTOR_SIZE
-MAX_COM_SIZE = 0xF000  # leave room for the COM program's stack in its 64 KiB segment
+MAX_COM_SIZE = 0xF000
 VALID_NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
 
@@ -61,26 +61,8 @@ class Volume:
 
 
 VOLUMES = {
-    "A": Volume(
-        letter="A",
-        total_sectors=2880,
-        sectors_per_cluster=1,
-        fat_sectors=9,
-        media_descriptor=0xF0,
-        sectors_per_track=18,
-        heads=2,
-    ),
-    # C: is intentionally a small 4 MiB FAT12 volume. Two sectors per cluster
-    # keep the FAT12 cluster count in range while giving the disk more room.
-    "C": Volume(
-        letter="C",
-        total_sectors=8192,
-        sectors_per_cluster=2,
-        fat_sectors=12,
-        media_descriptor=0xF8,
-        sectors_per_track=63,
-        heads=16,
-    ),
+    "A": Volume("A", 2880, 1, 9, 0xF0, 18, 2),
+    "C": Volume("C", 8192, 2, 12, 0xF8, 63, 16),
 }
 
 
@@ -103,7 +85,9 @@ def check_bpb(boot: bytes, volume: Volume) -> None:
     }
     for field, (actual, wanted) in expected.items():
         if actual != wanted:
-            raise SystemExit(f"invalid {volume.letter}: FAT12 BPB {field}: expected {wanted}, got {actual}")
+            raise SystemExit(
+                f"invalid {volume.letter}: FAT12 BPB {field}: expected {wanted}, got {actual}"
+            )
     if boot[54:62] != b"FAT12   ":
         raise SystemExit("boot sector does not describe a FAT12 volume")
 
@@ -120,24 +104,31 @@ def volume_boot_sector(template: bytes, volume: Volume) -> bytes:
     return bytes(boot)
 
 
-def fat83_name(path: Path) -> bytes:
-    """Convert a program path's basename to the shell's supported 8.3 form."""
+def fat83_file_name(path: Path) -> bytes:
+    """Convert a basename to an uppercase FAT 8.3 name."""
     try:
         path.name.encode("ascii")
     except UnicodeEncodeError as error:
-        raise SystemExit(f"program filename must be ASCII: {path.name}") from error
+        raise SystemExit(f"file name must be ASCII: {path.name}") from error
     name = path.name.upper()
     if name.count(".") != 1:
-        raise SystemExit(f"program must have a DOS 8.3 .COM name: {path.name}")
+        raise SystemExit(f"file must have a valid DOS 8.3 name: {path.name}")
     base, extension = name.rsplit(".", 1)
     if (
-        not base
-        or len(base) > 8
-        or extension != "COM"
-        or any(character not in VALID_NAME_CHARS for character in base)
+        not 1 <= len(base) <= 8
+        or not 1 <= len(extension) <= 3
+        or any(character not in VALID_NAME_CHARS for character in base + extension)
     ):
-        raise SystemExit(f"program must have a valid DOS 8.3 .COM name: {path.name}")
-    return base.ljust(8).encode("ascii") + b"COM"
+        raise SystemExit(f"file must have a valid DOS 8.3 name: {path.name}")
+    return base.ljust(8).encode("ascii") + extension.ljust(3).encode("ascii")
+
+
+def fat83_name(path: Path) -> bytes:
+    """Convert a program path's basename to the supported 8.3 .COM form."""
+    name = fat83_file_name(path)
+    if name[8:11] != b"COM":
+        raise SystemExit(f"program must have a DOS 8.3 .COM name: {path.name}")
+    return name
 
 
 def set_fat12_entry(fat: bytearray, cluster: int, value: int) -> None:
@@ -155,6 +146,7 @@ def build_image(
     kernel: bytes,
     programs: list[tuple[bytes, bytes]],
     volume: Volume,
+    files: list[tuple[bytes, bytes]] | None = None,
 ) -> bytearray:
     if len(boot_template) != SECTOR_SIZE:
         raise SystemExit(f"boot sector must be exactly {SECTOR_SIZE} bytes; got {len(boot_template)}")
@@ -179,47 +171,51 @@ def build_image(
 
     boot = volume_boot_sector(boot_template, volume)
     check_bpb(boot, volume)
+    all_files: list[tuple[bytes, bytes, bool]] = [
+        (name, payload, True) for name, payload in programs
+    ]
+    all_files.extend((name, payload, False) for name, payload in (files or []))
+    if len(all_files) > ROOT_ENTRIES:
+        raise SystemExit(f"root directory can hold at most {ROOT_ENTRIES} entries")
 
     seen_names: set[bytes] = set()
     required_clusters = 0
-    for name, program in programs:
+    for name, payload, is_program in all_files:
         if name in seen_names:
-            raise SystemExit(f"duplicate program name in {volume.letter}: root directory")
+            raise SystemExit(f"duplicate 8.3 file name in {volume.letter}: {name!r}")
         seen_names.add(name)
-        if not program:
-            raise SystemExit(f"COM program is empty: {name!r}")
-        if len(program) > MAX_COM_SIZE:
+        if not payload:
+            raise SystemExit(f"FAT12 file is empty: {name!r}")
+        if is_program and len(payload) > MAX_COM_SIZE:
             raise SystemExit(
-                f"COM program is {len(program)} bytes; MYSCREEN supports at most "
+                f"COM program is {len(payload)} bytes; MYSCREEN supports at most "
                 f"{MAX_COM_SIZE} bytes to reserve stack space"
             )
-        required_clusters += (len(program) + volume.cluster_bytes - 1) // volume.cluster_bytes
+        required_clusters += (len(payload) + volume.cluster_bytes - 1) // volume.cluster_bytes
 
-    if len(programs) > ROOT_ENTRIES:
-        raise SystemExit(f"root directory can hold at most {ROOT_ENTRIES} entries")
     if required_clusters > volume.cluster_count:
-        raise SystemExit(f"COM programs do not fit in the {volume.letter}: FAT12 data area")
+        raise SystemExit(f"files do not fit in the {volume.letter}: FAT12 data area")
 
     image = bytearray(volume.total_sectors * SECTOR_SIZE)
     image[:SECTOR_SIZE] = boot
     image[SECTOR_SIZE : SECTOR_SIZE + len(kernel)] = kernel
-
     fat = bytearray(volume.fat_sectors * SECTOR_SIZE)
     fat[:3] = bytes((volume.media_descriptor, 0xFF, 0xFF))
     root_offset = volume.root_lba * SECTOR_SIZE
     next_cluster = 2
-    for index, (name, program) in enumerate(programs):
-        cluster_count = (len(program) + volume.cluster_bytes - 1) // volume.cluster_bytes
+
+    for index, (name, payload, _is_program) in enumerate(all_files):
+        cluster_count = (len(payload) + volume.cluster_bytes - 1) // volume.cluster_bytes
         first_cluster = next_cluster
         if first_cluster + cluster_count - 1 > volume.max_cluster:
-            raise SystemExit(f"COM programs do not fit in the {volume.letter}: FAT12 cluster range")
+            raise SystemExit(f"files do not fit in the {volume.letter}: FAT12 cluster range")
 
         for cluster_index in range(cluster_count):
             cluster = next_cluster + cluster_index
             next_value = cluster + 1 if cluster_index + 1 < cluster_count else 0x0FFF
             set_fat12_entry(fat, cluster, next_value)
             data_start = cluster_index * volume.cluster_bytes
-            chunk = program[data_start : data_start + volume.cluster_bytes]
+            chunk = payload[data_start : data_start + volume.cluster_bytes]
             sector_offset = (volume.data_lba + (cluster - 2) * volume.sectors_per_cluster) * SECTOR_SIZE
             image[sector_offset : sector_offset + volume.cluster_bytes] = chunk.ljust(
                 volume.cluster_bytes, b"\0"
@@ -227,10 +223,10 @@ def build_image(
 
         entry = bytearray(32)
         entry[:11] = name
-        entry[11] = 0x20  # archive attribute
-        entry[24:26] = (0x0021).to_bytes(2, "little")  # 1980-01-01
+        entry[11] = 0x20
+        entry[24:26] = (0x0021).to_bytes(2, "little")
         entry[26:28] = first_cluster.to_bytes(2, "little")
-        entry[28:32] = len(program).to_bytes(4, "little")
+        entry[28:32] = len(payload).to_bytes(4, "little")
         entry_offset = root_offset + index * 32
         image[entry_offset : entry_offset + 32] = entry
         next_cluster += cluster_count
@@ -260,22 +256,27 @@ def main() -> None:
         default=[],
         help="add a 16-bit .COM program to the FAT12 root (may be repeated)",
     )
+    parser.add_argument(
+        "--file",
+        type=Path,
+        action="append",
+        default=[],
+        help="add an arbitrary non-empty DOS 8.3 file to the FAT12 root",
+    )
     args = parser.parse_args()
 
     boot_template = args.boot.read_bytes()
     kernel = args.kernel.read_bytes()
-    programs: list[tuple[bytes, bytes]] = []
-    for program_path in args.program:
-        programs.append((fat83_name(program_path), program_path.read_bytes()))
-
+    programs = [(fat83_name(path), path.read_bytes()) for path in args.program]
+    files = [(fat83_file_name(path), path.read_bytes()) for path in args.file]
     volume = VOLUMES[args.volume]
-    image = build_image(boot_template, kernel, programs, volume)
+    image = build_image(boot_template, kernel, programs, volume, files)
     args.image.parent.mkdir(parents=True, exist_ok=True)
     args.image.write_bytes(image)
     print(
         f"Created {args.image} ({len(image)} bytes, FAT12 {volume.letter}: volume, "
         f"{volume.sectors_per_cluster} sector(s)/cluster); kernel: {len(kernel)} bytes, "
-        f"{len(programs)} COM program(s), data starts at LBA {volume.data_lba}"
+        f"{len(programs)} COM program(s), {len(files)} data file(s), data starts at LBA {volume.data_lba}"
     )
 
 
