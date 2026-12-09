@@ -203,11 +203,12 @@ jobs:
             exit 1
           fi
 
-      - name: Upload bootable disk images
+      - name: Upload bootable disk images and VC.COM
         uses: actions/upload-artifact@v7
         with:
           name: myscreen-os-${{ github.sha }}
           path: |
+            build/VC.COM
             build/myscreen.img
             build/myscreen-c.img
             build/myscreen-install-*.img
