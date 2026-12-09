@@ -26,6 +26,7 @@
 .equ COM_LOAD_SEGMENT,      0x1000
 .equ COM_LOAD_OFFSET,       0x0100
 .equ COM_MAX_SIZE,          0xF000
+.equ API_LIST_CAPACITY,     18
 
 # Load FAT1 and the complete root directory into RAM for the selected volume.
 fs_init:
@@ -2744,6 +2745,10 @@ program_int21:
     je program_int21_char
     cmp ah, 0x09
     je program_int21_string
+    cmp ah, 0xE0
+    je program_int21_list
+    cmp ah, 0xE1
+    je program_int21_command
     iret
 
 program_int21_char:
@@ -2801,6 +2806,250 @@ program_int21_string_done:
     pop cx
     pop bx
     iret
+
+# INT 21h/AH=E0: enumerate one 18-entry FAT12 directory window.
+# DS:DX is an absolute path; ES:DI receives raw entries; CX is the start index.
+# Returns AX=count, DX=total, and CF=error.
+program_int21_list:
+    push bp
+    mov bp, sp
+    push bx
+    push cx
+    push si
+    push di
+    push ds
+    push es
+
+    mov ax, ds
+    xor bx, bx
+    mov ds, bx
+    mov word ptr [api_program_segment], ax
+    mov ax, es
+    mov word ptr [api_output_segment], ax
+    mov word ptr [api_output_offset], di
+    mov word ptr [api_path_offset], dx
+    mov word ptr [api_start_index], cx
+    mov word ptr [api_result_count], 0
+    mov word ptr [api_result_total], 0
+    mov byte ptr [api_error], 0
+
+    mov ax, word ptr [api_program_segment]
+    mov es, ax
+    mov si, word ptr [api_path_offset]
+    mov di, OFFSET FLAT:input_buf
+    mov cx, 128
+program_int21_list_copy_path:
+    mov al, byte ptr es:[si]
+    mov byte ptr [di], al
+    inc si
+    inc di
+    test al, al
+    jz program_int21_list_path_ready
+    loop program_int21_list_copy_path
+    mov byte ptr [api_error], 1
+    jmp program_int21_list_finish
+
+program_int21_list_path_ready:
+    xor ax, ax
+    mov es, ax
+    mov byte ptr [path_mode], 1
+    mov si, OFFSET FLAT:input_buf
+    call path_resolve
+    cmp byte ptr [path_error], 0
+    jne program_int21_list_fail
+    cmp byte ptr [fs_ready], 1
+    jne program_int21_list_fail
+
+    mov ax, word ptr [path_result_cluster]
+    test ax, ax
+    jnz program_int21_list_subdirectory
+    mov di, OFFSET FLAT:root_buffer
+    mov cx, FAT12_ROOT_ENTRIES
+program_int21_list_root_loop:
+    cmp byte ptr [di], 0
+    je program_int21_list_finish
+    cmp byte ptr [di], 0xE5
+    je program_int21_list_root_next
+    cmp byte ptr [di], '.'
+    je program_int21_list_root_next
+    test byte ptr [di + 11], 0x08
+    jnz program_int21_list_root_next
+    call program_int21_list_record
+program_int21_list_root_next:
+    add di, 32
+    loop program_int21_list_root_loop
+    jmp program_int21_list_finish
+
+program_int21_list_subdirectory:
+    cmp ax, 2
+    jb program_int21_list_fail
+    cmp ax, word ptr [fs_max_cluster]
+    ja program_int21_list_fail
+    mov word ptr [dir_scan_cluster], ax
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [dir_scan_steps], ax
+program_int21_list_load_cluster:
+    mov ax, word ptr [dir_scan_cluster]
+    call directory_load_cluster
+    jc program_int21_list_fail
+    mov di, OFFSET FLAT:dir_buffer
+    mov cx, word ptr [fs_entries_per_cluster]
+program_int21_list_sub_loop:
+    cmp byte ptr [di], 0
+    je program_int21_list_finish
+    cmp byte ptr [di], 0xE5
+    je program_int21_list_sub_next
+    cmp byte ptr [di], '.'
+    je program_int21_list_sub_next
+    test byte ptr [di + 11], 0x08
+    jnz program_int21_list_sub_next
+    call program_int21_list_record
+program_int21_list_sub_next:
+    add di, 32
+    loop program_int21_list_sub_loop
+    mov ax, word ptr [dir_scan_cluster]
+    call fat_get
+    cmp ax, FAT12_EOC_MIN
+    jae program_int21_list_finish
+    cmp ax, 2
+    jb program_int21_list_fail
+    cmp ax, word ptr [fs_max_cluster]
+    ja program_int21_list_fail
+    mov word ptr [dir_scan_cluster], ax
+    dec word ptr [dir_scan_steps]
+    jnz program_int21_list_load_cluster
+    jmp program_int21_list_fail
+
+program_int21_list_record:
+    push ax
+    push cx
+    mov ax, word ptr [api_result_total]
+    cmp ax, word ptr [api_start_index]
+    jb program_int21_list_record_count
+    mov ax, word ptr [api_result_count]
+    cmp ax, API_LIST_CAPACITY
+    jae program_int21_list_record_count
+    mov word ptr [api_entry_ptr], di
+    mov bx, 32
+    mul bx
+    add ax, word ptr [api_output_offset]
+    mov di, ax
+    mov ax, word ptr [api_output_segment]
+    mov es, ax
+    mov si, word ptr [api_entry_ptr]
+    mov cx, 32
+    cld
+    rep movsb
+    mov di, word ptr [api_entry_ptr]
+    inc word ptr [api_result_count]
+program_int21_list_record_count:
+    inc word ptr [api_result_total]
+    pop cx
+    pop ax
+    ret
+
+program_int21_list_fail:
+    mov byte ptr [api_error], 1
+program_int21_list_finish:
+    cmp byte ptr [api_error], 0
+    jne program_int21_list_set_carry
+    and word ptr [bp + 6], 0xFFFE
+    jmp program_int21_list_return
+program_int21_list_set_carry:
+    or word ptr [bp + 6], 1
+program_int21_list_return:
+    mov ax, word ptr [api_result_count]
+    mov dx, word ptr [api_result_total]
+    pop es
+    pop ds
+    pop di
+    pop si
+    pop cx
+    pop bx
+    pop bp
+    iret
+
+# INT 21h/AH=E1 runs a NUL-terminated MYSCREEN shell command at DS:DX.
+program_int21_command:
+    push bp
+    mov bp, sp
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push ds
+    push es
+
+    mov ax, ds
+    xor bx, bx
+    mov ds, bx
+    mov word ptr [api_program_segment], ax
+    mov word ptr [api_path_offset], dx
+    mov byte ptr [api_error], 0
+    mov ax, word ptr [api_program_segment]
+    mov es, ax
+    mov si, word ptr [api_path_offset]
+    mov di, OFFSET FLAT:input_buf
+    mov bx, OFFSET FLAT:input_raw_buf
+    mov cx, 128
+program_int21_command_copy:
+    mov al, byte ptr es:[si]
+    mov byte ptr [di], al
+    mov byte ptr [bx], al
+    inc si
+    inc di
+    inc bx
+    test al, al
+    jz program_int21_command_ready
+    loop program_int21_command_copy
+    mov byte ptr [api_error], 1
+    jmp program_int21_command_finish
+program_int21_command_ready:
+    xor ax, ax
+    mov es, ax
+    mov byte ptr [input_len], 0
+    call normalize_input
+    call program_sync_cursor
+    call dispatch
+program_int21_command_finish:
+    cmp byte ptr [api_error], 0
+    jne program_int21_command_set_carry
+    and word ptr [bp + 6], 0xFFFE
+    jmp program_int21_command_return
+program_int21_command_set_carry:
+    or word ptr [bp + 6], 1
+program_int21_command_return:
+    pop es
+    pop ds
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop bp
+    xor ax, ax
+    iret
+
+program_sync_cursor:
+    push ax
+    push bx
+    push dx
+    mov ah, 0x03
+    xor bx, bx
+    int 0x10
+    xor ax, ax
+    mov al, dh
+    mov bx, 80
+    mul bx
+    xor bx, bx
+    mov bl, dl
+    add ax, bx
+    mov word ptr [cursor_pos], ax
+    pop dx
+    pop bx
+    pop ax
+    ret
 
 program_return:
     mov ax, word ptr [program_old_int20_offset]

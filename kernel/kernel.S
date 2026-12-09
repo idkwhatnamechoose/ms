@@ -564,6 +564,12 @@ dispatch:
     jnz handle_setup
 
     mov si, OFFSET FLAT:input_buf
+    mov di, OFFSET FLAT:kw_vc
+    call string_equals
+    test al, al
+    jnz handle_vc
+
+    mov si, OFFSET FLAT:input_buf
     mov di, OFFSET FLAT:kw_dir
     call string_equals
     test al, al
@@ -1036,6 +1042,30 @@ handle_setup_missing:
     call puts
     ret
 
+handle_vc:
+    call fs_init_current
+    cmp byte ptr [fs_ready], 1
+    jne handle_fs_unavailable
+    mov si, OFFSET FLAT:vc_com_name
+    mov di, OFFSET FLAT:filename_buf
+    mov cx, 11
+    cld
+    rep movsb
+    mov word ptr [dir_search_cluster], 0
+    call find_entry
+    cmp byte ptr [file_found], 1
+    jne handle_vc_missing
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jnz handle_vc_missing
+    mov word ptr [path_result_parent], 0
+    mov word ptr [program_args_ptr], OFFSET FLAT:empty_program_args
+    jmp handle_com
+handle_vc_missing:
+    mov si, OFFSET FLAT:vc_missing_message
+    call puts
+    ret
+
 .include "kernel/fs.inc"
 
 .section .rodata
@@ -1054,7 +1084,7 @@ welcome_line1:
 welcome_line2:
     .asciz "  VGA text console (80x25) | BIOS keyboard and clock.\r\n"
 welcome_line3:
-    .asciz "  FAT12 A:/C: files; type NAME.COM to run a program.\r\n"
+    .asciz "  FAT12 A:/C: files; type VC to open the dual-panel manager.\r\n"
 welcome_fs_ready:
     .asciz "  FAT12 boot volume mounted (read/write).\r\n"
 welcome_fs_unavailable_message:
@@ -1065,6 +1095,8 @@ welcome_blank:
     .asciz "\r\n"
 setup_com_name:
     .ascii "SETUP   COM"
+vc_com_name:
+    .ascii "VC      COM"
 empty_program_args:
     .asciz ""
 setup_autostart_message:
@@ -1083,6 +1115,7 @@ kw_drive_a: .asciz "A:"
 kw_drive_c: .asciz "C:"
 kw_install: .asciz "INSTALL"
 kw_setup:  .asciz "SETUP"
+kw_vc:     .asciz "VC"
 kw_dir:    .asciz "DIR"
 kw_ls:     .asciz "LS"
 kw_type:   .asciz "TYPE"
@@ -1147,7 +1180,7 @@ help_line11:
 help_line12:
     .asciz "  TIME              Read the BIOS real-time clock.\r\n"
 help_line13:
-    .asciz "  ECHO / COLOR      Print text or change console color.\r\n"
+    .asciz "  ECHO / COLOR; VC opens the dual-panel file manager.\r\n"
 help_line14:
     .asciz "  CLEAR/CLS, REBOOT, HALT. Paths use FAT12 8.3 names.\r\n"
 about_line1:
@@ -1155,17 +1188,17 @@ about_line1:
 about_line2:
     .asciz "It boots through the PC BIOS and runs its kernel in 16-bit real mode.\r\n"
 about_line3:
-    .asciz "FAT12 A:/C: files, directories, and DOS-style COM programs are supported.\r\n"
+    .asciz "FAT12 files and the dual-panel Commander are included; DOS-style COM is limited.\r\n"
 version_prefix:
     .asciz "MYSCREEN OS version "
 version_suffix:
-    .asciz " (FAT12 directories, COM, 16-bit real-mode kernel)\r\n"
+    .asciz " (dual-panel Commander, FAT12, 16-bit real-mode kernel)\r\n"
 info_prefix:
     .asciz "System: MYSCREEN OS "
 info_line2:
     .asciz "CPU mode: 16-bit x86 real mode (BIOS services).\r\n"
 info_line3:
-    .asciz "Display: VGA color text, 80 columns x 25 rows.\r\n"
+    .asciz "Display: VGA text 80x25 with the colored Commander interface.\r\n"
 info_line4:
     .asciz "Input: BIOS keyboard; clock: BIOS real-time clock.\r\n"
 info_fs_ready:
@@ -1220,6 +1253,8 @@ cross_drive_unsupported_message:
     .asciz "Cross-drive COPY/REN is not supported; no changes made.\r\n"
 setup_usage_message:
     .asciz "SETUP.COM is not on this disk. Boot the MYSCREEN installer floppy.\r\n"
+vc_missing_message:
+    .asciz "VC.COM is not on the current drive.\r\n"
 install_usage_message:
     .asciz "Usage: INSTALL C: (target must be a prepared 4 MiB FAT12 volume).\r\n"
 install_bad_volume_message:
@@ -1399,6 +1434,15 @@ program_old_int20_offset: .word 0
 program_old_int20_segment: .word 0
 program_old_int21_offset: .word 0
 program_old_int21_segment: .word 0
+api_program_segment: .word 0
+api_output_segment: .word 0
+api_output_offset: .word 0
+api_path_offset: .word 0
+api_start_index: .word 0
+api_result_count: .word 0
+api_result_total: .word 0
+api_entry_ptr: .word 0
+api_error: .byte 0
 
 filename_buf: .space 11, 0
 display_name: .space 13, 0

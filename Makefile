@@ -4,7 +4,7 @@ OBJCOPY ?= objcopy
 PYTHON ?= python3
 QEMU ?= qemu-system-i386
 BUILD := build
-PROGRAMS ?= $(BUILD)/HELLO.COM
+PROGRAMS ?= $(BUILD)/HELLO.COM $(BUILD)/VC.COM
 PROGRAM_FLAGS = $(foreach program,$(PROGRAMS),--program $(program))
 
 .PHONY: all installer run run-c run-installer clean
@@ -40,6 +40,12 @@ $(BUILD)/hello.o: programs/hello.S | $(BUILD)
 
 $(BUILD)/HELLO.COM: $(BUILD)/hello.o programs/com.ld
 	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/hello.o
+
+$(BUILD)/vc.o: programs/vc.S | $(BUILD)
+	$(AS) --32 -o $@ $<
+
+$(BUILD)/VC.COM: $(BUILD)/vc.o programs/com.ld
+	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/vc.o
 
 $(BUILD)/setup.o: programs/setup.S | $(BUILD)
 	$(AS) --32 -o $@ $<

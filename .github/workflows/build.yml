@@ -28,7 +28,7 @@ jobs:
       - name: Build MYSCREEN
         run: make clean all
 
-      - name: "Validate A:/C: layouts and 1.44 MiB installer disks"
+      - name: "Validate A:/C: layouts, VC.COM, and 1.44 MiB installer disks"
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -37,6 +37,7 @@ jobs:
           boot = Path("build/boot.bin").read_bytes()
           kernel = Path("build/kernel.bin").read_bytes()
           hello = Path("build/HELLO.COM").read_bytes()
+          vc = Path("build/VC.COM").read_bytes()
           floppy = Path("build/myscreen.img").read_bytes()
           hard_disk = Path("build/myscreen-c.img").read_bytes()
 
@@ -52,6 +53,32 @@ jobs:
 
           def u16(data, offset):
               return int.from_bytes(data[offset:offset + 2], "little")
+
+          def fat12_entry(fat, cluster):
+              fat_offset = cluster + cluster // 2
+              packed = int.from_bytes(fat[fat_offset:fat_offset + 2], "little")
+              return (packed >> 4) & 0x0FFF if cluster & 1 else packed & 0x0FFF
+
+          def check_program(image, fat, entry, name, payload, *, spc, data_lba):
+              assert entry[:11] == name
+              assert entry[11] == 0x20
+              cluster = int.from_bytes(entry[26:28], "little")
+              size = int.from_bytes(entry[28:32], "little")
+              assert cluster >= 2 and size == len(payload) > 0
+
+              cluster_bytes = spc * sector
+              cluster_count = (size + cluster_bytes - 1) // cluster_bytes
+              contents = bytearray()
+              for index in range(cluster_count):
+                  data_offset = (data_lba + (cluster - 2) * spc) * sector
+                  contents.extend(image[data_offset:data_offset + cluster_bytes])
+                  next_cluster = fat12_entry(fat, cluster)
+                  if index + 1 == cluster_count:
+                      assert next_cluster >= 0x0FF8
+                  else:
+                      assert 2 <= next_cluster < 0x0FF8
+                      cluster = next_cluster
+              assert contents[:size] == payload
 
           def check_volume(image, *, spc, total, media, fat2_lba, fat_sectors, root_lba, data_lba):
               bpb = image[:512]
@@ -72,19 +99,9 @@ jobs:
 
               root_start = root_lba * sector
               root = image[root_start:(root_lba + 14) * sector]
-              entry = root[:32]
-              assert entry[:11] == b"HELLO   COM"
-              assert entry[11] == 0x20
-              cluster = int.from_bytes(entry[26:28], "little")
-              size = int.from_bytes(entry[28:32], "little")
-              assert cluster >= 2 and size == len(hello) > 0
-              fat_offset = cluster + cluster // 2
-              packed = int.from_bytes(fat1[fat_offset:fat_offset + 2], "little")
-              value = (packed >> 4) & 0x0FFF if cluster & 1 else packed & 0x0FFF
-              assert value >= 0x0FF8
-              data_offset = (data_lba + (cluster - 2) * spc) * sector
-              assert image[data_offset:data_offset + size] == hello
-              assert not any(root[32:])
+              check_program(image, fat1, root[:32], b"HELLO   COM", hello, spc=spc, data_lba=data_lba)
+              check_program(image, fat1, root[32:64], b"VC      COM", vc, spc=spc, data_lba=data_lba)
+              assert not any(root[64:])
 
           check_volume(
               floppy,
@@ -125,7 +142,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/myscreen-test-venv"
           "$RUNNER_TEMP/myscreen-test-venv/bin/pip" install --disable-pip-version-check -r requirements-test.txt
 
-      - name: Exercise FAT12 filesystems, install, and boot paths
+      - name: Exercise FAT12 filesystems, Commander, install, and boot paths
         run: |
           "$RUNNER_TEMP/myscreen-test-venv/bin/python" tests/test_fs_emulator.py
 

@@ -187,6 +187,7 @@ def run_shell(
     boot_drive: int = 0x00,
     boot: bool = False,
     floppy_media_paths: list[Path] | None = None,
+    extra_key_words: list[int] | None = None,
 ) -> tuple[str, dict[str, int]]:
     paths = {0x00: floppy_path}
     if hard_disk_path is not None:
@@ -227,6 +228,7 @@ def run_shell(
     uc.reg_write(UC_X86_REG_DL, boot_drive)
 
     keys = [ord(character) for command in commands for character in command + "\r"]
+    keys.extend(extra_key_words or [])
     stats = {
         "chs_reads": 0,
         "chs_writes": 0,
@@ -236,6 +238,8 @@ def run_shell(
     }
     key_enter_count = 0
     media_index = 0
+    bios_cursor_row = 0
+    bios_cursor_column = 0
 
     def set_carry(machine: Uc, enabled: bool) -> None:
         flags = machine.reg_read(UC_X86_REG_EFLAGS)
@@ -288,7 +292,7 @@ def run_shell(
         machine.reg_write(UC_X86_REG_IP, offset)
 
     def interrupt(machine: Uc, number: int, _user_data: object) -> None:
-        nonlocal key_enter_count, media_index
+        nonlocal key_enter_count, media_index, bios_cursor_row, bios_cursor_column
         flags = machine.reg_read(UC_X86_REG_EFLAGS)
         if number == 0x13:
             ax = machine.reg_read(UC_X86_REG_AX)
@@ -344,24 +348,46 @@ def run_shell(
             invoke_guest_interrupt(machine, number)
         elif number == 0x16:
             if keys:
-                key = keys.pop(0)
-                if key == 0x0D:
+                key_word = keys.pop(0)
+                if (key_word & 0xFF) == 0x0D:
                     key_enter_count += 1
                     if floppy_media is not None and key_enter_count > 2:
                         if media_index + 1 < len(floppy_media):
                             media_index += 1
                             disks[0x00] = floppy_media[media_index]
                             stats["media_swaps"] += 1
-                machine.reg_write(
-                    UC_X86_REG_AX,
-                    machine.reg_read(UC_X86_REG_AX) & 0xFF00 | key,
-                )
+                machine.reg_write(UC_X86_REG_AX, key_word)
             else:
                 machine.emu_stop()
         elif number == 0x10:
-            if (machine.reg_read(UC_X86_REG_AX) >> 8) == 0x03:
-                machine.reg_write(UC_X86_REG_DH, 0)
-                machine.reg_write(UC_X86_REG_DL, 0)
+            function = (machine.reg_read(UC_X86_REG_AX) >> 8) & 0xFF
+            if function == 0x00:
+                mode = machine.reg_read(UC_X86_REG_AX) & 0xFF
+                if mode == 0x03:
+                    machine.mem_write(0xB8000, bytes((0x20, 0x07)) * 2000)
+                    bios_cursor_row = 0
+                    bios_cursor_column = 0
+            elif function == 0x02:
+                bios_cursor_row = machine.reg_read(UC_X86_REG_DH) & 0xFF
+                bios_cursor_column = machine.reg_read(UC_X86_REG_DL) & 0xFF
+            elif function == 0x03:
+                machine.reg_write(UC_X86_REG_DH, bios_cursor_row)
+                machine.reg_write(UC_X86_REG_DL, bios_cursor_column)
+            elif function == 0x0E:
+                character = machine.reg_read(UC_X86_REG_AX) & 0xFF
+                if character == 0x0D:
+                    bios_cursor_column = 0
+                elif character == 0x0A:
+                    bios_cursor_row = min(bios_cursor_row + 1, 24)
+                elif character == 0x08:
+                    bios_cursor_column = max(bios_cursor_column - 1, 0)
+                elif character >= 0x20:
+                    cell = bios_cursor_row * 80 + bios_cursor_column
+                    machine.mem_write(0xB8000 + cell * 2, bytes((character, 0x07)))
+                    bios_cursor_column += 1
+                    if bios_cursor_column >= 80:
+                        bios_cursor_column = 0
+                        bios_cursor_row = min(bios_cursor_row + 1, 24)
             machine.reg_write(UC_X86_REG_EFLAGS, flags & ~1)
         elif number == 0x1A:
             machine.reg_write(UC_X86_REG_EFLAGS, flags & ~1)
@@ -633,6 +659,69 @@ def test_hard_disk_filesystem(
         raise AssertionError("rejected cross-drive operations modified a volume")
 
 
+def test_commander(kernel: bytes, hello: Path, vc: Path, temp: Path) -> None:
+    floppy_path = temp / "commander-a.img"
+    hard_disk_path = temp / "commander-c.img"
+    build_image(floppy_path, "A", [hello, vc])
+    build_image(hard_disk_path, "C", [hello])
+
+    key_words = [
+        0x0009,  # Tab: right panel
+        0x3C00,  # F2: change C: to A:
+        0x5000,
+        0x5000,  # Down twice to DEST
+        0x1C0D,  # Enter: open DEST
+        0x0008,  # Backspace: return to A: root
+        0x5000,
+        0x5000,
+        0x1C0D,  # Reopen DEST
+        0x0009,  # Tab: left panel
+        0x3F00,  # F5: copy selected file to the right panel
+        0x1C00,  # Dismiss copy result
+        0x4100,  # F7: create NEW
+        ord("N"),
+        ord("E"),
+        ord("W"),
+        0x000D,
+        0x1C00,  # Dismiss mkdir result
+        0x4000,  # F6: rename HELLO.COM
+        *map(ord, "RENAMED.COM"),
+        0x000D,
+        0x1C00,  # Dismiss rename result
+        0x4200,  # F8: delete the renamed file
+        ord("Y"),
+        0x1C00,  # Dismiss delete result
+        0x4400,  # F10: return to the shell
+    ]
+    screen, stats = run_shell(
+        floppy_path,
+        kernel,
+        ["MD DEST", "VC"],
+        hard_disk_path=hard_disk_path,
+        extra_key_words=key_words,
+    )
+    for expected in ("MYSCREEN COMMANDER", "A:\\DEST", "NEW"):
+        if expected not in screen:
+            raise AssertionError(f"Commander screen is missing {expected!r}:\\n{screen}")
+    if stats["chs_writes"] == 0 or stats["edd_reads"] == 0:
+        raise AssertionError(f"Commander did not exercise CHS and EDD paths: {stats}")
+
+    image = floppy_path.read_bytes()
+    fat = assert_fats_synced(image, "A")
+    root = root_entries(image, "A")
+    destination = find_entry(root, b"DEST       ")
+    new_directory = find_entry(root, b"NEW        ")
+    if any(entry[:11] in (b"HELLO   COM", b"RENAMED COM") for entry in root):
+        raise AssertionError("Commander F6/F8 did not rename and delete the selected file")
+    if not (destination[11] & 0x10 and new_directory[11] & 0x10):
+        raise AssertionError("Commander F7 did not create the requested directory")
+    destination_cluster = int.from_bytes(destination[26:28], "little")
+    copied_entries = directory_entries(image, fat, destination_cluster, "A")
+    copied_hello = find_entry(copied_entries, b"HELLO   COM")
+    if read_file(image, fat, copied_hello, "A") != hello.read_bytes():
+        raise AssertionError("Commander F5 did not copy the complete selected file")
+
+
 def test_install_and_c_boot(
     kernel: bytes, hello: Path, big_program: Path, temp: Path
 ) -> None:
@@ -716,6 +805,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="myscreen-fat12-test-") as temporary:
         temp = Path(temporary)
         hello = build / "HELLO.COM"
+        vc = build / "VC.COM"
         big_program = temp / "BIG.COM"
         # Put a marker in sector two so TYPE must traverse both sectors of C:'s
         # first 2-sector cluster, not just the first data sector.
@@ -726,9 +816,10 @@ def main() -> None:
 
         test_floppy_filesystem(kernel, hello, big_program, temp)
         test_hard_disk_filesystem(kernel, hello, big_program, test_floppy, temp)
+        test_commander(kernel, hello, vc, temp)
         test_install_and_c_boot(kernel, hello, big_program, temp)
 
-    print("FAT12 A:/C: paths, file/directory operations, EDD, install, and boot tests passed.")
+    print("FAT12 A:/C: paths, file/directory operations, Commander UI, EDD, install, and boot tests passed.")
 
 
 if __name__ == "__main__":
