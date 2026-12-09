@@ -25,8 +25,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends binutils make python3 python3-venv qemu-system-x86
 
-      - name: Build MYSCREEN
-        run: make clean all
+      - name: Build MYSCREEN and VC-only floppy
+        run: make clean all vc-floppy
 
       - name: "Validate A:/C: layouts, VC.COM, and 1.44 MiB installer disks"
         run: |
@@ -39,12 +39,16 @@ jobs:
           hello = Path("build/HELLO.COM").read_bytes()
           vc = Path("build/VC.COM").read_bytes()
           floppy = Path("build/myscreen.img").read_bytes()
+          vc_only_floppy = Path("build/vc-only.img").read_bytes()
           hard_disk = Path("build/myscreen-c.img").read_bytes()
 
           assert len(boot) == sector and boot[510:512] == b"\x55\xaa"
           assert len(kernel) <= 64 * sector
           assert len(floppy) == 1_474_560
+          assert len(vc_only_floppy) == 1_474_560
           assert len(hard_disk) == 4_194_304
+          assert vc_only_floppy[:512] == boot
+          assert vc_only_floppy[512:512 + len(kernel)] == kernel
           assert floppy[:512] == boot
           assert floppy[512:512 + len(kernel)] == kernel
           assert hard_disk[:3] == boot[:3]
@@ -123,6 +127,14 @@ jobs:
               root_lba=89,
               data_lba=103,
           )
+
+          vc_fat1 = vc_only_floppy[65 * sector:74 * sector]
+          vc_fat2 = vc_only_floppy[74 * sector:83 * sector]
+          vc_root = vc_only_floppy[83 * sector:97 * sector]
+          assert vc_fat1 == vc_fat2
+          check_program(vc_only_floppy, vc_fat1, vc_root[:32], b"VC      COM", vc, spc=1, data_lba=97)
+          assert not any(vc_root[32:]), "VC-only floppy must not contain other files"
+
           install_disks = sorted(Path("build").glob("myscreen-install-*.img"))
           assert len(install_disks) >= 2, "installer must contain multiple floppy images"
           assert len(Path("build/SETUP.COM").read_bytes()) <= 0xF000
@@ -185,6 +197,23 @@ jobs:
             exit 1
           fi
 
+      - name: "Boot VC-only floppy in QEMU"
+        run: |
+          set +e
+          timeout 5s qemu-system-i386 \
+            -machine accel=tcg \
+            -m 16M \
+            -drive file=build/vc-only.img,format=raw,if=floppy \
+            -boot order=a \
+            -display none -monitor none -serial none \
+            -no-reboot -no-shutdown
+          qemu_status=$?
+          set -e
+          if [ "$qemu_status" -ne 124 ]; then
+            echo "QEMU exited before the VC-only floppy timed out (status $qemu_status)." >&2
+            exit 1
+          fi
+
       - name: "Boot C: image in QEMU through EDD/LBA"
         run: |
           set +e
@@ -212,5 +241,13 @@ jobs:
             build/myscreen.img
             build/myscreen-c.img
             build/myscreen-install-*.img
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload VC-only floppy artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: myscreen-vc-only-${{ github.sha }}
+          path: build/vc-only.img
           if-no-files-found: error
           retention-days: 30

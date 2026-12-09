@@ -7,9 +7,11 @@ BUILD := build
 PROGRAMS ?= $(BUILD)/HELLO.COM $(BUILD)/VC.COM
 PROGRAM_FLAGS = $(foreach program,$(PROGRAMS),--program $(program))
 
-.PHONY: all installer run run-c run-installer clean
+.PHONY: all installer vc-floppy run run-c run-installer clean
 
 all: $(BUILD)/myscreen.img $(BUILD)/myscreen-c.img installer
+
+vc-floppy: $(BUILD)/vc-only.img
 
 installer: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/myscreen-c.img $(BUILD)/SETUP.COM tools/make_install_set.py tools/mkimage.py
 	$(PYTHON) tools/make_install_set.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/myscreen-c.img $(BUILD)/SETUP.COM $(BUILD)/myscreen-install
@@ -52,6 +54,9 @@ $(BUILD)/setup.o: programs/setup.S | $(BUILD)
 
 $(BUILD)/SETUP.COM: $(BUILD)/setup.o programs/com.ld
 	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/setup.o
+
+$(BUILD)/vc-only.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/VC.COM tools/mkimage.py
+	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $@ --volume A --program $(BUILD)/VC.COM
 
 $(BUILD)/myscreen.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(PROGRAMS) tools/mkimage.py
 	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $@ --volume A $(PROGRAM_FLAGS)

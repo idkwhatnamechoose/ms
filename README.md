@@ -98,9 +98,10 @@ make
 make run       # загрузка обычной A:, HDD C: подключён
 make run-c     # загрузка с HDD C:, дискета A: подключена
 make run-installer  # загрузка первой дискеты комплекта Setup
+make vc-floppy      # отдельная загрузочная A: только с VC.COM
 ```
 
-`make` создаёт обычные образы `build/myscreen.img` (1,44 MiB, `A:`) и `build/myscreen-c.img` (4 MiB, `C:`), `build/SETUP.COM` и три дискеты `build/myscreen-install-1.img` … `-3.img` (каждая не более 1,44 MiB). QEMU открывает образы на запись, поэтому изменения сохраняются в соответствующих файлах. Для реальной установки последовательно подключите к `A:` подготовленные установочные дискеты; `make run-installer` запускает первую с образом `C:` в QEMU. `make clean` удаляет каталог `build`.
+`make` создаёт обычные образы `build/myscreen.img` (1,44 MiB, `A:`) и `build/myscreen-c.img` (4 MiB, `C:`), `build/SETUP.COM` и три дискеты `build/myscreen-install-1.img` … `-3.img` (каждая не более 1,44 MiB). Команда `make vc-floppy` создаёт отдельный загрузочный `build/vc-only.img` (1,44 MiB), в корне которого находится только `VC.COM`. QEMU открывает образы на запись, поэтому изменения сохраняются в соответствующих файлах. Для реальной установки последовательно подключите к `A:` подготовленные установочные дискеты; `make run-installer` запускает первую с образом `C:` в QEMU. `make clean` удаляет каталог `build`.
 
 Система рассчитана на PC BIOS (в QEMU он включён по умолчанию), а не на чистый UEFI без CSM.
 
@@ -115,7 +116,7 @@ python3 -m venv /tmp/myscreen-test-venv
 /tmp/myscreen-test-venv/bin/python tests/test_install_emulator.py
 ```
 
-GitHub Actions проверяет геометрию образов, наличие и содержимое `HELLO.COM` и `VC.COM` в A:/C: и лимит 1,44 MiB на каждую установочную дискету, выполняет shell/Commander/install-тесты в Unicorn и загружает обычные A:, C: и первую установочную дискету в QEMU. Все образы прикладываются к запуску как artifact `myscreen-os-<commit SHA>` на 30 дней: **Actions → нужный запуск → Artifacts**.
+GitHub Actions проверяет геометрию образов, наличие и содержимое `HELLO.COM` и `VC.COM` в A:/C: и `VC.COM` как единственный файл отдельной дискеты, выполняет shell/Commander/install-тесты в Unicorn и загружает обычные A:, C: и первую установочную дискету в QEMU. Образы прикладываются к запуску как artifact `myscreen-os-<commit SHA>`, а дискета только с Commander — отдельным artifact `myscreen-vc-only-<commit SHA>`; срок хранения 30 дней: **Actions → нужный запуск → Artifacts**.
 
 ## Структура проекта
 
