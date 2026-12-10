@@ -65,6 +65,7 @@ def main() -> None:
     parser.add_argument("kernel", type=Path, help="compiled MYSCREEN kernel")
     parser.add_argument("c_image", type=Path, help="complete 4 MiB C: raw image")
     parser.add_argument("setup_com", type=Path, help="compiled SETUP.COM installer")
+    parser.add_argument("desktop_com", type=Path, help="compiled DESKTOP.COM program manager")
     parser.add_argument("prefix", type=Path, help="output prefix, e.g. build/myscreen-install")
     args = parser.parse_args()
 
@@ -73,16 +74,24 @@ def main() -> None:
     if total_sectors > 0xFFFF:
         raise SystemExit("installer manifest supports at most 65535 target sectors")
     setup_com = args.setup_com.read_bytes()
+    desktop_com = args.desktop_com.read_bytes()
     if not setup_com:
         raise SystemExit("SETUP.COM is empty")
     if len(setup_com) > 0xF000:
         raise SystemExit("SETUP.COM exceeds MYSCREEN's 60 KiB program limit")
     if args.setup_com.name.upper() != SETUP_NAME:
         raise SystemExit(f"installer program must be named {SETUP_NAME}")
+    if not desktop_com:
+        raise SystemExit("DESKTOP.COM is empty")
+    if len(desktop_com) > 0xF000:
+        raise SystemExit("DESKTOP.COM exceeds MYSCREEN's 60 KiB program limit")
+    if args.desktop_com.name.upper() != "DESKTOP.COM":
+        raise SystemExit("desktop program must be named DESKTOP.COM")
 
     setup_clusters = math.ceil(len(setup_com) / SECTOR_SIZE)
+    desktop_clusters = math.ceil(len(desktop_com) / SECTOR_SIZE)
     manifest_clusters = math.ceil(MANIFEST.size / SECTOR_SIZE)
-    chunk_sectors = A_DATA_CLUSTERS - setup_clusters - manifest_clusters
+    chunk_sectors = A_DATA_CLUSTERS - setup_clusters - desktop_clusters - manifest_clusters
     if chunk_sectors < 65:
         raise SystemExit("SETUP.COM leaves too little room for an installation chunk")
     disk_count = math.ceil(total_sectors / chunk_sectors)
@@ -117,25 +126,21 @@ def main() -> None:
                 )
             )
             output = args.prefix.parent / f"{args.prefix.name}-{disk_number}.img"
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(mkimage),
-                    str(args.boot),
-                    str(args.kernel),
-                    str(output),
-                    "--volume",
-                    "A",
-                    "--program",
-                    str(args.setup_com),
-                    "--file",
-                    str(payload_path),
-                    "--file",
-                    str(manifest_path),
-                ],
-                check=True,
-                cwd=ROOT,
-            )
+            command = [
+                sys.executable,
+                str(mkimage),
+                str(args.boot),
+                str(args.kernel),
+                str(output),
+                "--volume",
+                "A",
+                "--program",
+                str(args.setup_com),
+            ]
+            if disk_number == 1:
+                command.extend(("--file", str(args.desktop_com)))
+            command.extend(("--file", str(payload_path), "--file", str(manifest_path)))
+            subprocess.run(command, check=True, cwd=ROOT)
             if output.stat().st_size != FLOPPY_SIZE:
                 raise SystemExit(f"installer disk is not a standard 1.44 MiB image: {output}")
             outputs.append(output)

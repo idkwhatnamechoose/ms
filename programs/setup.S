@@ -149,6 +149,10 @@ setup_all_disks_done:
     jmp setup_exit
 
 setup_preserve_done:
+    # Keep preserved installs aligned with 0.8.0's auto-start desktop.
+    mov dx, OFFSET FLAT:command_update_desktop
+    mov ah, 0xE1
+    int 0x21
     mov dx, OFFSET FLAT:message_preserve_complete
     call puts
     jmp setup_exit
@@ -864,7 +868,7 @@ disk_transfer_done:
 message_title:
     .ascii "MYSCREEN Setup - install the OS on C: (4 MiB).\r\n$"
 message_preserve_option:
-    .ascii "1. Update boot/kernel; preserve all C: files.\r\n$"
+    .ascii "1. Update boot/kernel and DESKTOP.COM; keep other files.\r\n$"
 message_format_option:
     .ascii "2. Format C: and install cleanly (erases all data).\r\n$"
 message_choice_prompt:
@@ -890,7 +894,9 @@ message_writing:
 message_writing_suffix:
     .ascii " (progress dots):\r\n$"
 message_preserve_complete:
-    .ascii "Updated C: boot/kernel; all BPB and file data preserved.\r\n$"
+    .ascii "Updated C: boot, kernel and DESKTOP.COM; other files preserved.\r\n$"
+command_update_desktop:
+    .asciz "COPY A:\\DESKTOP.COM C:\\DESKTOP.COM"
 message_format_complete:
     .ascii "Format/install complete; C: was verified. Remove disks and reboot.\r\n$"
 message_preserve_target_invalid:

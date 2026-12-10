@@ -34,7 +34,7 @@ def installer_disks(build: Path) -> list[Path]:
     return disks
 
 
-def validate_media_set(disks: list[Path], c_image: bytes, setup_com: bytes) -> None:
+def validate_media_set(disks: list[Path], c_image: bytes, setup_com: bytes, desktop_com: bytes) -> None:
     expected_start = 0
     for disk_number, path in enumerate(disks, start=1):
         image = path.read_bytes()
@@ -52,6 +52,12 @@ def validate_media_set(disks: list[Path], c_image: bytes, setup_com: bytes) -> N
         manifest_entry = emulator.find_entry(entries, b"SETUP   MAN")
         if emulator.read_file(image, fat, setup_entry, "A") != setup_com:
             raise AssertionError(f"{path.name} contains a different SETUP.COM")
+        desktop_entries = [entry for entry in entries if entry[:11] == b"DESKTOP COM"]
+        if disk_number == 1:
+            if len(desktop_entries) != 1 or emulator.read_file(image, fat, desktop_entries[0], "A") != desktop_com:
+                raise AssertionError("installer disk 1 must carry the matching DESKTOP.COM")
+        elif desktop_entries:
+            raise AssertionError(f"{path.name} unexpectedly duplicates DESKTOP.COM")
 
         manifest_bytes = emulator.read_file(image, fat, manifest_entry, "A")
         if len(manifest_bytes) != MANIFEST.size:
@@ -100,9 +106,10 @@ def test_installer(build: Path, kernel: bytes, temp: Path) -> None:
     disks = installer_disks(build)
     c_image = (build / "myscreen-c.img").read_bytes()
     setup_com = (build / "SETUP.COM").read_bytes()
+    desktop_com = (build / "DESKTOP.COM").read_bytes()
     if len(c_image) != C_IMAGE_SIZE:
         raise AssertionError("the installer target image is not 4 MiB")
-    validate_media_set(disks, c_image, setup_com)
+    validate_media_set(disks, c_image, setup_com, desktop_com)
 
     # Simulate the user inserting one damaged disk 2, then retrying with the
     # correct disk. The installer must checksum each payload before writing it.
@@ -134,7 +141,8 @@ def test_installer(build: Path, kernel: bytes, temp: Path) -> None:
     # and 64 reserved kernel sectors while retaining the BPB and all files.
     preserve_target = temp / "preserve-c.img"
     preserve_target.write_bytes(c_image)
-    standard_floppy = build / "myscreen.img"
+    standard_floppy = temp / "preserve-source-a.img"
+    emulator.build_image(standard_floppy, "A", [build / "HELLO.COM", build / "VC.COM"])
     marker_screen, _ = emulator.run_shell(
         standard_floppy,
         kernel,
@@ -151,24 +159,40 @@ def test_installer(build: Path, kernel: bytes, temp: Path) -> None:
         hard_disk_path=preserve_target,
         boot=True,
     )
-    if "all BPB and file data preserved" not in preserve_screen:
-        raise AssertionError(f"preserve mode did not report success:\n{preserve_screen}")
-    if preserve_stats["edd_writes"] != 65:
-        raise AssertionError(f"preserve mode wrote outside the reserved OS area: {preserve_stats}")
+    if "other files preserved" not in preserve_screen or "DESKTOP.COM" not in preserve_screen:
+        raise AssertionError(f"preserve mode did not report the desktop update:\n{preserve_screen}")
+    if preserve_stats["edd_writes"] <= 65:
+        raise AssertionError(f"preserve mode did not copy DESKTOP.COM after reserved sectors: {preserve_stats}")
     after_preserve = preserve_target.read_bytes()
     if after_preserve[3:62] != before_preserve[3:62]:
         raise AssertionError("preserve mode changed the target BPB")
-    if after_preserve[65 * SECTOR_SIZE :] != before_preserve[65 * SECTOR_SIZE :]:
-        raise AssertionError("preserve mode changed FAT, root directory, or file data")
     if after_preserve[:3] != c_image[:3] or after_preserve[62:SECTOR_SIZE] != c_image[62:SECTOR_SIZE]:
         raise AssertionError("preserve mode did not install the MYSCREEN boot code")
     if after_preserve[SECTOR_SIZE : 65 * SECTOR_SIZE] != c_image[SECTOR_SIZE : 65 * SECTOR_SIZE]:
         raise AssertionError("preserve mode did not install all reserved kernel sectors")
-    preserved_fat = emulator.volume_fat(after_preserve, "C")
-    preserved_entries = emulator.root_entries(after_preserve, "C")
-    marker = emulator.find_entry(preserved_entries, b"KEEP    TXT")
-    if emulator.read_file(after_preserve, preserved_fat, marker, "C") != b"installer-preservation-check":
+
+    before_fat = emulator.volume_fat(before_preserve, "C")
+    before_entries = emulator.root_entries(before_preserve, "C")
+    after_fat = emulator.volume_fat(after_preserve, "C")
+    after_entries = emulator.root_entries(after_preserve, "C")
+    before_files = {
+        entry[:11]: emulator.read_file(before_preserve, before_fat, entry, "C")
+        for entry in before_entries
+    }
+    after_files = {
+        entry[:11]: emulator.read_file(after_preserve, after_fat, entry, "C")
+        for entry in after_entries
+    }
+    if before_files.keys() != after_files.keys():
+        raise AssertionError("preserve mode changed the set of root files")
+    for name, contents in before_files.items():
+        expected = desktop_com if name == b"DESKTOP COM" else contents
+        if after_files[name] != expected:
+            raise AssertionError(f"preserve mode did not preserve/update {name!r} correctly")
+    if after_files.get(b"KEEP    TXT") != b"installer-preservation-check":
         raise AssertionError("preserve mode lost the user's C: file")
+    if after_files.get(b"DESKTOP COM") != desktop_com:
+        raise AssertionError("preserve mode did not install the graphical Program Manager")
 
     # SETUP remains callable from the DOS-style shell, not just through boot.
     command_screen, _ = emulator.run_shell(
@@ -177,6 +201,7 @@ def test_installer(build: Path, kernel: bytes, temp: Path) -> None:
         ["A:", "SETUP", "Q"],
         hard_disk_path=preserve_target,
         boot_drive=0x80,
+        initial_key_words=[0x011B],
     )
     if "MYSCREEN Setup" not in command_screen or "Setup cancelled" not in command_screen:
         raise AssertionError(f"SETUP shell command did not launch the installer:\n{command_screen}")

@@ -4,7 +4,7 @@ OBJCOPY ?= objcopy
 PYTHON ?= python3
 QEMU ?= qemu-system-i386
 BUILD := build
-PROGRAMS ?= $(BUILD)/HELLO.COM $(BUILD)/VC.COM
+PROGRAMS ?= $(BUILD)/HELLO.COM $(BUILD)/VC.COM $(BUILD)/DESKTOP.COM
 PROGRAM_FLAGS = $(foreach program,$(PROGRAMS),--program $(program))
 
 .PHONY: all installer vc-floppy run run-c run-installer clean
@@ -13,8 +13,8 @@ all: $(BUILD)/myscreen.img $(BUILD)/myscreen-c.img installer
 
 vc-floppy: $(BUILD)/vc-only.img
 
-installer: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/myscreen-c.img $(BUILD)/SETUP.COM tools/make_install_set.py tools/mkimage.py
-	$(PYTHON) tools/make_install_set.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/myscreen-c.img $(BUILD)/SETUP.COM $(BUILD)/myscreen-install
+installer: $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/myscreen-c.img $(BUILD)/SETUP.COM $(BUILD)/DESKTOP.COM tools/make_install_set.py tools/mkimage.py
+	$(PYTHON) tools/make_install_set.py $(BUILD)/boot.bin $(BUILD)/kernel.bin $(BUILD)/myscreen-c.img $(BUILD)/SETUP.COM $(BUILD)/DESKTOP.COM $(BUILD)/myscreen-install
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -48,6 +48,12 @@ $(BUILD)/vc.o: programs/vc.S | $(BUILD)
 
 $(BUILD)/VC.COM: $(BUILD)/vc.o programs/com.ld
 	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/vc.o
+
+$(BUILD)/desktop.o: programs/desktop.S | $(BUILD)
+	$(AS) --32 -o $@ $<
+
+$(BUILD)/DESKTOP.COM: $(BUILD)/desktop.o programs/com.ld
+	$(LD) -m elf_i386 -T programs/com.ld -o $@ $(BUILD)/desktop.o
 
 $(BUILD)/setup.o: programs/setup.S | $(BUILD)
 	$(AS) --32 -o $@ $<

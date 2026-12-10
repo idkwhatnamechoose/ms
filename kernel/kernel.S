@@ -31,6 +31,7 @@ boot_drive_selected:
     call clear_screen
     call draw_welcome
     call maybe_autostart_setup
+    call maybe_autostart_desktop
 
 shell_loop:
     # Keep the prompt cyan while preserving the user's selected text color.
@@ -103,12 +104,38 @@ maybe_autostart_setup:
     call find_entry
     cmp byte ptr [file_found], 1
     jne maybe_autostart_done
+    mov byte ptr [setup_autostarted], 1
     mov word ptr [path_result_parent], 0
     mov word ptr [program_args_ptr], OFFSET FLAT:empty_program_args
     mov si, OFFSET FLAT:setup_autostart_message
     call puts
     call handle_com
 maybe_autostart_done:
+    ret
+
+# Start the graphical Program Manager when DESKTOP.COM is present. Installer
+# media deliberately return to the text shell after SETUP.COM completes.
+maybe_autostart_desktop:
+    cmp byte ptr [setup_autostarted], 1
+    je maybe_autostart_desktop_done
+    cmp byte ptr [fs_ready], 1
+    jne maybe_autostart_desktop_done
+    mov si, OFFSET FLAT:desktop_com_name
+    mov di, OFFSET FLAT:filename_buf
+    mov cx, 11
+    cld
+    rep movsb
+    mov word ptr [dir_search_cluster], 0
+    call find_entry
+    cmp byte ptr [file_found], 1
+    jne maybe_autostart_desktop_done
+    mov di, word ptr [file_entry_ptr]
+    test byte ptr [di + 11], 0x10
+    jnz maybe_autostart_desktop_done
+    mov word ptr [path_result_parent], 0
+    mov word ptr [program_args_ptr], OFFSET FLAT:empty_program_args
+    call handle_com
+maybe_autostart_desktop_done:
     ret
 
 # Print a zero-terminated string at DS:SI. Preserves AX and SI.
@@ -1082,9 +1109,9 @@ welcome_bottom:
 welcome_line1:
     .asciz "  BIOS bootloader + assembly kernel. No host OS required.\r\n"
 welcome_line2:
-    .asciz "  VGA text console (80x25) | BIOS keyboard and clock.\r\n"
+    .asciz "  VGA 80x25 shell; 320x200 Program Manager starts next.\r\n"
 welcome_line3:
-    .asciz "  FAT12 A:/C: files; type VC to open the dual-panel manager.\r\n"
+    .asciz "  FAT12 A:/C: files; type VC for the dual-panel manager.\r\n"
 welcome_fs_ready:
     .asciz "  FAT12 boot volume mounted (read/write).\r\n"
 welcome_fs_unavailable_message:
@@ -1097,6 +1124,8 @@ setup_com_name:
     .ascii "SETUP   COM"
 vc_com_name:
     .ascii "VC      COM"
+desktop_com_name:
+    .ascii "DESKTOP COM"
 empty_program_args:
     .asciz ""
 setup_autostart_message:
@@ -1314,6 +1343,7 @@ time_buf:      .space 9, 0
 disk_drive: .byte 0
 boot_bios_drive: .byte 0
 current_drive: .byte 0
+setup_autostarted: .byte 0
 fs_loaded_drive: .byte 0xFF
 fs_ready: .byte 0
 path_drive_explicit: .byte 0
@@ -1445,12 +1475,16 @@ install_lba: .word 0
 install_sector_count: .word 0
 install_boot_buffer: .space 512, 0
 program_args_ptr: .word 0
+program_load_segment: .word 0
 program_saved_ss: .word 0
 program_saved_sp: .word 0
 program_old_int20_offset: .word 0
 program_old_int20_segment: .word 0
 program_old_int21_offset: .word 0
 program_old_int21_segment: .word 0
+program_depth: .byte 0
+# Six words per nesting level: saved stack and previous INT 20h/21h vectors.
+program_context_stack: .space 4 * 12, 0
 api_program_segment: .word 0
 api_output_segment: .word 0
 api_output_offset: .word 0

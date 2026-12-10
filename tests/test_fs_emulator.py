@@ -190,6 +190,7 @@ def run_shell(
     boot_drive: int = 0x00,
     boot: bool = False,
     floppy_media_paths: list[Path] | None = None,
+    initial_key_words: list[int] | None = None,
     extra_key_words: list[int] | None = None,
 ) -> tuple[str, dict[str, int]]:
     paths = {0x00: floppy_path}
@@ -230,7 +231,8 @@ def run_shell(
     uc.reg_write(UC_X86_REG_EFLAGS, 0x0202)
     uc.reg_write(UC_X86_REG_DL, boot_drive)
 
-    keys = [ord(character) for command in commands for character in command + "\r"]
+    keys = list(initial_key_words or [])
+    keys.extend(ord(character) for command in commands for character in command + "\r")
     keys.extend(extra_key_words or [])
     stats = {
         "chs_reads": 0,
@@ -238,6 +240,10 @@ def run_shell(
         "edd_reads": 0,
         "edd_writes": 0,
         "media_swaps": 0,
+        "graphics_mode_entries": 0,
+        "graphics_nonzero_pixels": 0,
+        "graphics_distinct_colors": 0,
+        "hello_demo_visible": 0,
     }
     key_enter_count = 0
     media_index = 0
@@ -247,6 +253,10 @@ def run_shell(
     def set_carry(machine: Uc, enabled: bool) -> None:
         flags = machine.reg_read(UC_X86_REG_EFLAGS)
         machine.reg_write(UC_X86_REG_EFLAGS, flags | 1 if enabled else flags & ~1)
+
+    def set_zero(machine: Uc, enabled: bool) -> None:
+        flags = machine.reg_read(UC_X86_REG_EFLAGS)
+        machine.reg_write(UC_X86_REG_EFLAGS, flags | 0x40 if enabled else flags & ~0x40)
 
     def transfer(
         machine: Uc,
@@ -350,18 +360,31 @@ def run_shell(
         if number in (0x20, 0x21):
             invoke_guest_interrupt(machine, number)
         elif number == 0x16:
-            if keys:
-                key_word = keys.pop(0)
-                if (key_word & 0xFF) == 0x0D:
-                    key_enter_count += 1
-                    if floppy_media is not None and key_enter_count > 2:
-                        if media_index + 1 < len(floppy_media):
-                            media_index += 1
-                            disks[0x00] = floppy_media[media_index]
-                            stats["media_swaps"] += 1
-                machine.reg_write(UC_X86_REG_AX, key_word)
+            function = (machine.reg_read(UC_X86_REG_AX) >> 8) & 0xFF
+            if function == 0x01:
+                if keys:
+                    machine.reg_write(UC_X86_REG_AX, keys[0])
+                    set_zero(machine, False)
+                else:
+                    set_zero(machine, True)
+            elif function == 0x00:
+                if keys:
+                    console_text = bytes(machine.mem_read(0xB8000, 4000))[::2]
+                    if b"Hello from MYSCREEN COM!" in console_text:
+                        stats["hello_demo_visible"] = 1
+                    key_word = keys.pop(0)
+                    if (key_word & 0xFF) == 0x0D:
+                        key_enter_count += 1
+                        if floppy_media is not None and key_enter_count > 2:
+                            if media_index + 1 < len(floppy_media):
+                                media_index += 1
+                                disks[0x00] = floppy_media[media_index]
+                                stats["media_swaps"] += 1
+                    machine.reg_write(UC_X86_REG_AX, key_word)
+                else:
+                    machine.emu_stop()
             else:
-                machine.emu_stop()
+                raise AssertionError(f"unsupported BIOS keyboard function {function:#x}")
         elif number == 0x10:
             function = (machine.reg_read(UC_X86_REG_AX) >> 8) & 0xFF
             if function == 0x00:
@@ -370,6 +393,9 @@ def run_shell(
                     machine.mem_write(0xB8000, bytes((0x20, 0x07)) * 2000)
                     bios_cursor_row = 0
                     bios_cursor_column = 0
+                elif mode == 0x13:
+                    machine.mem_write(0xA0000, bytes(320 * 200))
+                    stats["graphics_mode_entries"] += 1
             elif function == 0x02:
                 bios_cursor_row = machine.reg_read(UC_X86_REG_DH) & 0xFF
                 bios_cursor_column = machine.reg_read(UC_X86_REG_DL) & 0xFF
@@ -399,6 +425,9 @@ def run_shell(
 
     uc.hook_add(UC_HOOK_INTR, interrupt)
     uc.emu_start(start_address, 0x100000, count=500_000_000)
+    graphics = bytes(uc.mem_read(0xA0000, 320 * 200))
+    stats["graphics_nonzero_pixels"] = sum(pixel != 0 for pixel in graphics)
+    stats["graphics_distinct_colors"] = len(set(graphics))
     if keys:
         raise AssertionError(f"shell did not consume all keyboard input ({len(keys)} keys remain)")
     if floppy_media is None:
@@ -417,6 +446,64 @@ def assert_fats_synced(image: bytes | bytearray, volume: str) -> bytes:
     if fat1 != fat2:
         raise AssertionError(f"FAT copies are not synchronized on {volume}:")
     return fat1
+
+
+def test_desktop_autostart_and_nested_app(
+    kernel: bytes, hello: Path, vc: Path, desktop: Path, temp: Path
+) -> None:
+    image_path = temp / "desktop-autostart-a.img"
+    build_image(image_path, "A", [hello, vc, desktop])
+
+    # Boot into the Program Manager, open VC.COM, launch the HELLO.COM demo,
+    # then exit to the preserved text shell and run VER.
+    screen, stats = run_shell(
+        image_path,
+        kernel,
+        ["VER"],
+        boot=True,
+        initial_key_words=[0x1C0D, 0x4400, 0x4D00, 0x1C0D, 0x1E61, 0x4D00, 0x1C0D],
+    )
+    if "MYSCREEN OS version 0.8.0" not in screen:
+        raise AssertionError(f"desktop did not return to the versioned shell:\\n{screen}")
+    if (
+        stats["graphics_mode_entries"] < 3
+        or stats["graphics_nonzero_pixels"] < 60_000
+        or stats["graphics_distinct_colors"] < 6
+    ):
+        raise AssertionError(f"Program Manager did not draw and restore its VGA desktop: {stats}")
+    if stats["chs_reads"] == 0:
+        raise AssertionError("desktop boot did not load its image through BIOS floppy reads")
+    if stats["hello_demo_visible"] != 1:
+        raise AssertionError("HELLO.COM did not render inside the desktop's text demo")
+
+
+def test_desktop_autostart_from_c(
+    kernel: bytes, hello: Path, vc: Path, desktop: Path, temp: Path
+) -> None:
+    floppy_path = temp / "desktop-boot-a.img"
+    hard_disk_path = temp / "desktop-boot-c.img"
+    build_image(floppy_path, "A", [hello])
+    build_image(hard_disk_path, "C", [hello, vc, desktop])
+
+    screen, stats = run_shell(
+        floppy_path,
+        kernel,
+        ["VER"],
+        hard_disk_path=hard_disk_path,
+        boot_drive=0x80,
+        boot=True,
+        initial_key_words=[0x011B],
+    )
+    if "MYSCREEN OS version 0.8.0" not in screen:
+        raise AssertionError(f"C: desktop did not return to its text shell:\\n{screen}")
+    if (
+        stats["graphics_mode_entries"] < 1
+        or stats["graphics_nonzero_pixels"] < 60_000
+        or stats["graphics_distinct_colors"] < 6
+    ):
+        raise AssertionError(f"C: Program Manager did not draw its VGA desktop: {stats}")
+    if stats["edd_reads"] < BOOT_KERNEL_SECTORS:
+        raise AssertionError(f"C: desktop boot did not load the kernel through EDD: {stats}")
 
 
 def test_floppy_filesystem(kernel: bytes, hello: Path, big_program: Path, temp: Path) -> None:
@@ -905,6 +992,7 @@ def main() -> None:
         temp = Path(temporary)
         hello = build / "HELLO.COM"
         vc = build / "VC.COM"
+        desktop = build / "DESKTOP.COM"
         big_program = temp / "BIG.COM"
         # Put a marker in sector two so TYPE must traverse both sectors of C:'s
         # first 2-sector cluster, not just the first data sector.
@@ -913,6 +1001,8 @@ def main() -> None:
         test_floppy = temp / "filesystem-a.img"
         build_image(test_floppy, "A", [hello, big_program])
 
+        test_desktop_autostart_and_nested_app(kernel, hello, vc, desktop, temp)
+        test_desktop_autostart_from_c(kernel, hello, vc, desktop, temp)
         test_floppy_filesystem(kernel, hello, big_program, temp)
         test_hard_disk_filesystem(kernel, hello, big_program, test_floppy, temp)
         test_cross_drive_copy(kernel, hello, big_program, temp)
@@ -920,7 +1010,7 @@ def main() -> None:
         test_commander_cross_drive_copy(kernel, hello, vc, temp)
         test_install_and_c_boot(kernel, hello, big_program, temp)
 
-    print("FAT12 A:/C: paths, cross-drive COPY, Commander, EDD, install, and boot tests passed.")
+    print("VGA desktop, nested COM apps, FAT12 A:/C: paths, Commander, install, and boot tests passed.")
 
 
 if __name__ == "__main__":

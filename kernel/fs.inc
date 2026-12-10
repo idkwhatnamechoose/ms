@@ -27,6 +27,7 @@
 .equ COM_LOAD_OFFSET,       0x0100
 .equ COM_MAX_SIZE,          0xF000
 .equ API_LIST_CAPACITY,     18
+.equ MAX_PROGRAM_NESTING,    4
 
 # Load FAT1 and the complete root directory into RAM for the selected volume.
 fs_init:
@@ -2799,8 +2800,14 @@ handle_com:
     cmp word ptr [file_remaining_low], COM_MAX_SIZE
     ja handle_com_too_large
 
+    # Keep nested COM programs in separate 64 KiB segments so a parent (such
+    # as DESKTOP.COM) remains resident while it launches a child program.
+    movzx ax, byte ptr [program_depth]
+    shl ax, 12
+    add ax, COM_LOAD_SEGMENT
+    mov word ptr [program_load_segment], ax
+
     # Zero the complete program segment, including PSP and initial stack.
-    mov ax, COM_LOAD_SEGMENT
     mov es, ax
     xor di, di
     xor ax, ax
@@ -2865,10 +2872,11 @@ handle_com_next_cluster:
 
 handle_com_loaded:
     # Minimal PSP: INT 20h termination stub, end segment, and command tail.
-    mov ax, COM_LOAD_SEGMENT
+    mov ax, word ptr [program_load_segment]
     mov es, ax
     mov word ptr es:[0], 0x20CD
-    mov word ptr es:[2], 0x2000
+    add ax, 0x1000
+    mov word ptr es:[2], ax
     mov si, word ptr [program_args_ptr]
     mov di, 0x0081
     xor cx, cx
@@ -2931,9 +2939,11 @@ handle_com_tail_done:
     mov word ptr [0x0086], 0
 
     cli
-    mov ax, COM_LOAD_SEGMENT
+    mov ax, word ptr [program_load_segment]
     mov ss, ax
     mov sp, 0xFFFE
+    push ax
+    push COM_LOAD_OFFSET
     mov ds, ax
     mov es, ax
     xor ax, ax
@@ -2944,7 +2954,7 @@ handle_com_tail_done:
     xor di, di
     xor bp, bp
     sti
-    ljmp COM_LOAD_SEGMENT, COM_LOAD_OFFSET
+    retf
 
 handle_com_empty:
     mov si, OFFSET FLAT:program_empty_message
@@ -3248,7 +3258,53 @@ program_int21_command_ready:
     mov byte ptr [input_len], 0
     call normalize_input
     call program_sync_cursor
+
+    # Save the active COM's return context around a child dispatch. The loader
+    # places each nested image in a different segment; these slots preserve the
+    # parent's stack and INT vectors until the child returns.
+    movzx bx, byte ptr [program_depth]
+    cmp bx, MAX_PROGRAM_NESTING
+    jae program_int21_command_nested_limit
+    mov ax, bx
+    shl bx, 3
+    shl ax, 2
+    add bx, ax
+    mov ax, word ptr [program_saved_ss]
+    mov word ptr [program_context_stack + bx], ax
+    mov ax, word ptr [program_saved_sp]
+    mov word ptr [program_context_stack + bx + 2], ax
+    mov ax, word ptr [program_old_int20_offset]
+    mov word ptr [program_context_stack + bx + 4], ax
+    mov ax, word ptr [program_old_int20_segment]
+    mov word ptr [program_context_stack + bx + 6], ax
+    mov ax, word ptr [program_old_int21_offset]
+    mov word ptr [program_context_stack + bx + 8], ax
+    mov ax, word ptr [program_old_int21_segment]
+    mov word ptr [program_context_stack + bx + 10], ax
+    inc byte ptr [program_depth]
     call dispatch
+    dec byte ptr [program_depth]
+
+    movzx bx, byte ptr [program_depth]
+    mov ax, bx
+    shl bx, 3
+    shl ax, 2
+    add bx, ax
+    mov ax, word ptr [program_context_stack + bx]
+    mov word ptr [program_saved_ss], ax
+    mov ax, word ptr [program_context_stack + bx + 2]
+    mov word ptr [program_saved_sp], ax
+    mov ax, word ptr [program_context_stack + bx + 4]
+    mov word ptr [program_old_int20_offset], ax
+    mov ax, word ptr [program_context_stack + bx + 6]
+    mov word ptr [program_old_int20_segment], ax
+    mov ax, word ptr [program_context_stack + bx + 8]
+    mov word ptr [program_old_int21_offset], ax
+    mov ax, word ptr [program_context_stack + bx + 10]
+    mov word ptr [program_old_int21_segment], ax
+    jmp program_int21_command_finish
+program_int21_command_nested_limit:
+    mov byte ptr [api_error], 1
 program_int21_command_finish:
     cmp byte ptr [api_error], 0
     jne program_int21_command_set_carry

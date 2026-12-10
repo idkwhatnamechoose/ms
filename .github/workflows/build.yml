@@ -25,10 +25,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends binutils make python3 python3-venv qemu-system-x86
 
-      - name: Build MYSCREEN and VC-only floppy
+      - name: Build MYSCREEN desktop and VC-only floppy
         run: make clean all vc-floppy
 
-      - name: "Validate A:/C: layouts, VC.COM, and 1.44 MiB installer disks"
+      - name: "Validate A:/C: layouts, desktop apps, and 1.44 MiB installer disks"
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -38,6 +38,7 @@ jobs:
           kernel = Path("build/kernel.bin").read_bytes()
           hello = Path("build/HELLO.COM").read_bytes()
           vc = Path("build/VC.COM").read_bytes()
+          desktop = Path("build/DESKTOP.COM").read_bytes()
           floppy = Path("build/myscreen.img").read_bytes()
           vc_only_floppy = Path("build/vc-only.img").read_bytes()
           hard_disk = Path("build/myscreen-c.img").read_bytes()
@@ -105,7 +106,8 @@ jobs:
               root = image[root_start:(root_lba + 14) * sector]
               check_program(image, fat1, root[:32], b"HELLO   COM", hello, spc=spc, data_lba=data_lba)
               check_program(image, fat1, root[32:64], b"VC      COM", vc, spc=spc, data_lba=data_lba)
-              assert not any(root[64:])
+              check_program(image, fat1, root[64:96], b"DESKTOP COM", desktop, spc=spc, data_lba=data_lba)
+              assert not any(root[96:])
 
           check_volume(
               floppy,
@@ -154,7 +156,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/myscreen-test-venv"
           "$RUNNER_TEMP/myscreen-test-venv/bin/pip" install --disable-pip-version-check -r requirements-test.txt
 
-      - name: Exercise FAT12 filesystems, Commander, install, and boot paths
+      - name: Exercise VGA desktop, FAT12, Commander, install, and boot paths
         run: |
           "$RUNNER_TEMP/myscreen-test-venv/bin/python" tests/test_fs_emulator.py
 
@@ -193,7 +195,7 @@ jobs:
           qemu_status=$?
           set -e
           if [ "$qemu_status" -ne 124 ]; then
-            echo "QEMU exited before the A: shell timed out (status $qemu_status)." >&2
+            echo "QEMU exited before the A: Program Manager timed out (status $qemu_status)." >&2
             exit 1
           fi
 
@@ -228,16 +230,18 @@ jobs:
           qemu_status=$?
           set -e
           if [ "$qemu_status" -ne 124 ]; then
-            echo "QEMU exited before the C: shell timed out (status $qemu_status)." >&2
+            echo "QEMU exited before the C: Program Manager timed out (status $qemu_status)." >&2
             exit 1
           fi
 
-      - name: Upload bootable disk images and VC.COM
+      - name: Upload bootable disk images and desktop programs
         uses: actions/upload-artifact@v7
         with:
           name: myscreen-os-${{ github.sha }}
           path: |
+            build/HELLO.COM
             build/VC.COM
+            build/DESKTOP.COM
             build/myscreen.img
             build/myscreen-c.img
             build/myscreen-install-*.img
