@@ -2171,12 +2171,22 @@ handle_copy:
     cld
     rep movsb
 
+    mov al, byte ptr [disk_drive]
+    mov byte ptr [copy_src_bios_drive], al
+    mov ax, word ptr [fs_sectors_per_cluster]
+    mov word ptr [copy_src_sectors_per_cluster], ax
+    mov ax, word ptr [fs_data_lba]
+    mov word ptr [copy_src_data_lba], ax
+    mov ax, word ptr [fs_fat1_lba]
+    mov word ptr [copy_src_fat_lba], ax
+    mov ax, word ptr [fs_max_cluster]
+    mov word ptr [copy_src_max_cluster], ax
+    mov ax, word ptr [fs_cluster_count]
+    mov word ptr [copy_src_cluster_count], ax
+
     mov si, word ptr [copy_dest_input_ptr]
     mov byte ptr [path_mode], 0
     call path_resolve
-    mov al, byte ptr [path_target_drive]
-    cmp al, byte ptr [copy_src_drive]
-    jne handle_cross_drive_unsupported
     cmp byte ptr [path_error], 0
     je handle_copy_destination_file_path
     cmp byte ptr [path_trailing_separator], 1
@@ -2184,9 +2194,6 @@ handle_copy:
     mov si, word ptr [copy_dest_input_ptr]
     mov byte ptr [path_mode], 1
     call path_resolve
-    mov al, byte ptr [path_target_drive]
-    cmp al, byte ptr [copy_src_drive]
-    jne handle_cross_drive_unsupported
     cmp byte ptr [path_error], 0
     jne handle_path_error
     mov ax, word ptr [path_result_cluster]
@@ -2200,6 +2207,10 @@ handle_copy_destination_file_path:
     mov ax, word ptr [path_result_parent]
     mov word ptr [copy_dest_parent], ax
 handle_copy_find_destination:
+    mov al, byte ptr [path_target_drive]
+    mov byte ptr [copy_dest_drive], al
+    mov al, byte ptr [disk_drive]
+    mov byte ptr [copy_dest_bios_drive], al
     mov ax, word ptr [copy_dest_parent]
     mov word ptr [dir_search_cluster], ax
     call find_entry
@@ -2235,6 +2246,9 @@ handle_copy_destination_file:
     mov di, word ptr [file_entry_ptr]
     test byte ptr [di + 11], 0x10
     jnz handle_is_directory
+    mov al, byte ptr [copy_dest_drive]
+    cmp al, byte ptr [copy_src_drive]
+    jne handle_copy_save_existing
     mov ax, word ptr [copy_dest_parent]
     cmp ax, word ptr [copy_src_parent]
     jne handle_copy_save_existing
@@ -2256,7 +2270,14 @@ handle_copy_destination_missing:
     jc handle_directory_reserve_error
 handle_copy_begin:
     mov byte ptr [copy_error], 0
+    mov al, byte ptr [copy_src_drive]
+    cmp al, byte ptr [copy_dest_drive]
+    je handle_copy_begin_same_drive
+    call copy_file_chain_cross_drive
+    jmp handle_copy_begin_check
+handle_copy_begin_same_drive:
     call copy_file_chain
+handle_copy_begin_check:
     cmp byte ptr [copy_error], 0
     jne handle_copy_chain_error
     mov ax, word ptr [copy_old_dest_cluster]
@@ -2396,6 +2417,222 @@ copy_file_chain_full:
     ret
 copy_file_chain_corrupt:
     mov byte ptr [copy_error], 3
+    ret
+
+# Copy across A: and C: without replacing the destination's active FAT cache.
+# Source FAT links are fetched directly from the source disk, while io_buffer
+# streams one sector at a time between the two devices.
+copy_file_chain_cross_drive:
+    mov word ptr [copy_new_first], 0
+    mov word ptr [copy_new_prev], 0
+    mov word ptr [copy_src_sector_index], 0
+    mov word ptr [copy_dest_sector_index], 0
+    mov word ptr [copy_sector_remaining], 0
+
+    # Convert the 32-bit file size to a sector count: high * 128 + ceil(low/512).
+    mov ax, word ptr [copy_src_size_high]
+    mov bx, 128
+    mul bx
+    test dx, dx
+    jnz copy_file_chain_cross_corrupt
+    mov word ptr [copy_sector_remaining], ax
+    mov ax, word ptr [copy_src_size_low]
+    mov dx, ax
+    and dx, 0x01FF
+    shr ax, 9
+    test dx, dx
+    jz copy_file_chain_cross_size_ready
+    inc ax
+copy_file_chain_cross_size_ready:
+    add word ptr [copy_sector_remaining], ax
+    jc copy_file_chain_cross_corrupt
+    cmp word ptr [copy_sector_remaining], 0
+    je copy_file_chain_cross_done
+    mov ax, word ptr [copy_src_cluster_count]
+    mov bx, word ptr [copy_src_sectors_per_cluster]
+    mul bx
+    test dx, dx
+    jnz copy_file_chain_cross_corrupt
+    cmp word ptr [copy_sector_remaining], ax
+    ja copy_file_chain_cross_corrupt
+
+    mov ax, word ptr [copy_src_cluster]
+    cmp ax, 2
+    jb copy_file_chain_cross_corrupt
+    cmp ax, word ptr [copy_src_max_cluster]
+    ja copy_file_chain_cross_corrupt
+    mov ax, word ptr [copy_src_cluster_count]
+    mov word ptr [copy_src_chain_steps], ax
+    call copy_file_chain_cross_allocate
+    jc copy_file_chain_cross_full
+
+copy_file_chain_cross_sector:
+    cmp word ptr [copy_sector_remaining], 0
+    je copy_file_chain_cross_done
+    mov ax, word ptr [copy_src_cluster]
+    cmp ax, 2
+    jb copy_file_chain_cross_corrupt
+    cmp ax, word ptr [copy_src_max_cluster]
+    ja copy_file_chain_cross_corrupt
+
+    # Source LBA = data start + cluster offset + sector-in-cluster.
+    sub ax, 2
+    mov bx, word ptr [copy_src_sectors_per_cluster]
+    mul bx
+    test dx, dx
+    jnz copy_file_chain_cross_corrupt
+    add ax, word ptr [copy_src_data_lba]
+    jc copy_file_chain_cross_corrupt
+    add ax, word ptr [copy_src_sector_index]
+    jc copy_file_chain_cross_corrupt
+    mov word ptr [copy_src_lba], ax
+
+    mov al, byte ptr [copy_src_bios_drive]
+    mov byte ptr [disk_drive], al
+    mov ax, word ptr [copy_src_lba]
+    call disk_read_lba
+    jc copy_file_chain_cross_disk_error
+
+    # cluster_to_lba uses the still-loaded destination geometry.
+    mov ax, word ptr [copy_dest_cluster]
+    call cluster_to_lba
+    add ax, word ptr [copy_dest_sector_index]
+    jc copy_file_chain_cross_corrupt
+    mov word ptr [copy_dest_lba], ax
+    mov al, byte ptr [copy_dest_bios_drive]
+    mov byte ptr [disk_drive], al
+    mov ax, word ptr [copy_dest_lba]
+    call disk_write_lba
+    jc copy_file_chain_cross_disk_error
+
+    dec word ptr [copy_sector_remaining]
+    jz copy_file_chain_cross_done
+
+    inc word ptr [copy_src_sector_index]
+    mov ax, word ptr [copy_src_sector_index]
+    cmp ax, word ptr [copy_src_sectors_per_cluster]
+    jb copy_file_chain_cross_source_ready
+    mov word ptr [copy_src_sector_index], 0
+    dec word ptr [copy_src_chain_steps]
+    jz copy_file_chain_cross_corrupt
+    call copy_file_chain_cross_get_next
+    jc copy_file_chain_cross_disk_error
+    mov ax, word ptr [copy_src_next_cluster]
+    cmp ax, FAT12_EOC_MIN
+    jae copy_file_chain_cross_corrupt
+    cmp ax, 2
+    jb copy_file_chain_cross_corrupt
+    cmp ax, word ptr [copy_src_max_cluster]
+    ja copy_file_chain_cross_corrupt
+    mov word ptr [copy_src_cluster], ax
+copy_file_chain_cross_source_ready:
+    inc word ptr [copy_dest_sector_index]
+    mov ax, word ptr [copy_dest_sector_index]
+    cmp ax, word ptr [fs_sectors_per_cluster]
+    jb copy_file_chain_cross_sector
+    call copy_file_chain_cross_allocate
+    jc copy_file_chain_cross_full
+    jmp copy_file_chain_cross_sector
+
+# Allocate and append one target cluster; CF means the destination is full.
+copy_file_chain_cross_allocate:
+    call allocate_cluster
+    jc copy_file_chain_cross_allocate_failed
+    mov word ptr [copy_new_cluster], ax
+    cmp word ptr [copy_new_first], 0
+    jne copy_file_chain_cross_link
+    mov word ptr [copy_new_first], ax
+    jmp copy_file_chain_cross_linked
+copy_file_chain_cross_link:
+    mov ax, word ptr [copy_new_prev]
+    mov dx, word ptr [copy_new_cluster]
+    call fat_set
+copy_file_chain_cross_linked:
+    mov ax, word ptr [copy_new_cluster]
+    mov word ptr [copy_new_prev], ax
+    mov word ptr [copy_dest_cluster], ax
+    mov word ptr [copy_dest_sector_index], 0
+    clc
+    ret
+copy_file_chain_cross_allocate_failed:
+    stc
+    ret
+
+# Read the next cluster from the source FAT1 without disturbing destination FAT.
+# Returns AX in copy_src_next_cluster and CF on a BIOS read error.
+copy_file_chain_cross_get_next:
+    mov ax, word ptr [copy_src_cluster]
+    mov bx, ax
+    shr bx, 1
+    add bx, ax
+    mov word ptr [copy_src_fat_offset], bx
+    mov ax, bx
+    shr ax, 9
+    add ax, word ptr [copy_src_fat_lba]
+    jc copy_file_chain_cross_fat_error
+    mov word ptr [copy_src_lba], ax
+    mov al, byte ptr [copy_src_bios_drive]
+    mov byte ptr [disk_drive], al
+    mov ax, word ptr [copy_src_lba]
+    call disk_read_lba
+    jc copy_file_chain_cross_fat_error
+
+    mov bx, word ptr [copy_src_fat_offset]
+    and bx, 0x01FF
+    mov al, byte ptr [io_buffer + bx]
+    mov byte ptr [copy_src_fat_byte0], al
+    cmp bx, 511
+    jne copy_file_chain_cross_fat_same_sector
+    mov ax, word ptr [copy_src_fat_offset]
+    shr ax, 9
+    inc ax
+    add ax, word ptr [copy_src_fat_lba]
+    jc copy_file_chain_cross_fat_error
+    call disk_read_lba
+    jc copy_file_chain_cross_fat_error
+    mov al, byte ptr [io_buffer]
+    mov byte ptr [copy_src_fat_byte1], al
+    jmp copy_file_chain_cross_fat_decode
+copy_file_chain_cross_fat_same_sector:
+    inc bx
+    mov al, byte ptr [io_buffer + bx]
+    mov byte ptr [copy_src_fat_byte1], al
+copy_file_chain_cross_fat_decode:
+    xor ax, ax
+    mov al, byte ptr [copy_src_fat_byte0]
+    xor dx, dx
+    mov dl, byte ptr [copy_src_fat_byte1]
+    shl dx, 8
+    or ax, dx
+    mov dx, word ptr [copy_src_cluster]
+    test dx, 1
+    jz copy_file_chain_cross_fat_even
+    shr ax, 4
+copy_file_chain_cross_fat_even:
+    and ax, 0x0FFF
+    mov word ptr [copy_src_next_cluster], ax
+    clc
+    ret
+copy_file_chain_cross_fat_error:
+    stc
+    ret
+
+copy_file_chain_cross_done:
+    mov al, byte ptr [copy_dest_bios_drive]
+    mov byte ptr [disk_drive], al
+    mov byte ptr [copy_error], 0
+    ret
+copy_file_chain_cross_disk_error:
+    mov byte ptr [copy_error], 1
+    jmp copy_file_chain_cross_restore_drive
+copy_file_chain_cross_full:
+    mov byte ptr [copy_error], 2
+    jmp copy_file_chain_cross_restore_drive
+copy_file_chain_cross_corrupt:
+    mov byte ptr [copy_error], 3
+copy_file_chain_cross_restore_drive:
+    mov al, byte ptr [copy_dest_bios_drive]
+    mov byte ptr [disk_drive], al
     ret
 
 handle_ren:

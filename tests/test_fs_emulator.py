@@ -154,6 +154,7 @@ def build_image(
     output: Path,
     volume: str,
     programs: list[Path],
+    files: list[Path] | None = None,
 ) -> None:
     command = [
         sys.executable,
@@ -166,6 +167,8 @@ def build_image(
     ]
     for program in programs:
         command.extend(("--program", str(program)))
+    for file in files or []:
+        command.extend(("--file", str(file)))
     subprocess.run(command, check=True, cwd=ROOT, capture_output=True, text=True)
 
 
@@ -543,14 +546,13 @@ def test_hard_disk_filesystem(
         floppy_path,
         kernel,
         [
-            "C:",
             "WRITE C:\\ROOT.TXT Root data survives on C",
             "MD C:\\WORK",
             "MD C:\\WORK\\SUB",
             "WRITE C:\\WORK\\NOTE.TXT C drive mixed data",
             "COPY C:\\BIG.COM C:\\WORK",
             "REN C:\\WORK\\NOTE.TXT C:\\WORK\\RENAMED.TXT",
-            "CD C:\\WORK",
+            "cd C:\\WORK",
             "TYPE RENAMED.TXT",
             "DIR C:/WORK",
         ],
@@ -641,22 +643,87 @@ def test_hard_disk_filesystem(
     if read_file(image, fat, find_entry(many_files, b"NEW     TXT"), "C") != b"reused-c-slot":
         raise AssertionError("C: reused directory slot has incorrect file data")
 
-    # Cross-volume COPY and REN are explicitly rejected before either disk is changed.
+    # Cross-drive REN remains unsupported and must not alter either volume.
     before_a = floppy_path.read_bytes()
     before_c = hard_disk_path.read_bytes()
     cross_screen, _ = run_shell(
         floppy_path,
         kernel,
+        ["REN A:\\HELLO.COM C:\\SHOULD.COM"],
+        hard_disk_path=hard_disk_path,
+    )
+    if "Cross-drive REN is not supported" not in cross_screen:
+        raise AssertionError(f"cross-drive REN was not rejected safely: {cross_screen}")
+    if floppy_path.read_bytes() != before_a or hard_disk_path.read_bytes() != before_c:
+        raise AssertionError("rejected cross-drive REN modified a volume")
+
+
+def test_cross_drive_copy(
+    kernel: bytes, hello: Path, big_program: Path, temp: Path
+) -> None:
+    floppy_path = temp / "cross-copy-a.img"
+    hard_disk_path = temp / "cross-copy-c.img"
+    wide_file = temp / "WIDE.BIN"
+    wide_payload = bytes((index * 37 + 11) % 251 for index in range(180 * 1024))
+    wide_file.write_bytes(wide_payload)
+    wide_c_file = temp / "WIDEC.BIN"
+    wide_c_payload = bytes((index * 19 + 7) % 251 for index in range(360 * 1024))
+    wide_c_file.write_bytes(wide_c_payload)
+    build_image(floppy_path, "A", [hello, big_program], [wide_file])
+    build_image(hard_disk_path, "C", [hello], [wide_c_file])
+    big_payload = big_program.read_bytes()
+
+    screen, stats = run_shell(
+        floppy_path,
+        kernel,
         [
-            "COPY A:\\HELLO.COM C:\\SHOULD.COM",
-            "REN A:\\HELLO.COM C:\\SHOULD.COM",
+            "MD C:\\WORK",
+            "cd C:\\WORK",
+            "WRITE BIG.BIN stale destination data",
+            "COPY A:\\BIG.COM BIG.BIN",
+            "COPY A:\\HELLO.COM C:\\WORK\\",
+            "COPY A:\\WIDE.BIN C:\\WORK\\WIDE.BIN",
+            "cd A:\\",
+            "COPY C:\\WORK\\BIG.BIN A:\\BIGBACK.BIN",
+            "COPY C:\\WIDEC.BIN A:\\CWIDE.BIN",
         ],
         hard_disk_path=hard_disk_path,
     )
-    if cross_screen.count("Cross-drive COPY/REN is not supported") != 2:
-        raise AssertionError(f"cross-drive operations were not rejected safely:\n{cross_screen}")
-    if floppy_path.read_bytes() != before_a or hard_disk_path.read_bytes() != before_c:
-        raise AssertionError("rejected cross-drive operations modified a volume")
+    if "Current directory: C:\\WORK" not in screen:
+        raise AssertionError(f"CD did not switch to a directory on C: {screen}")
+    if stats["chs_writes"] == 0 or stats["edd_writes"] == 0:
+        raise AssertionError(f"cross-drive COPY did not write through both BIOS paths: {stats}")
+
+    image_a = floppy_path.read_bytes()
+    image_c = hard_disk_path.read_bytes()
+    fat_a = assert_fats_synced(image_a, "A")
+    fat_c = assert_fats_synced(image_c, "C")
+    root_a = root_entries(image_a, "A")
+    root_c = root_entries(image_c, "C")
+    work = find_entry(root_c, b"WORK       ")
+    work_cluster = int.from_bytes(work[26:28], "little")
+    work_files = directory_entries(image_c, fat_c, work_cluster, "C")
+    copied_big = find_entry(work_files, b"BIG     BIN")
+    copied_hello = find_entry(work_files, b"HELLO   COM")
+    copied_wide = find_entry(work_files, b"WIDE    BIN")
+    round_trip = find_entry(root_a, b"BIGBACK BIN")
+    wide_round_trip = find_entry(root_a, b"CWIDE   BIN")
+    source_big = find_entry(root_a, b"BIG     COM")
+    source_wide_c = find_entry(root_c, b"WIDEC   BIN")
+    if read_file(image_c, fat_c, copied_big, "C") != big_payload:
+        raise AssertionError("A: to C: COPY did not preserve the multi-cluster payload")
+    if read_file(image_c, fat_c, copied_hello, "C") != hello.read_bytes():
+        raise AssertionError("COPY to a cross-drive directory path lost HELLO.COM")
+    if read_file(image_c, fat_c, copied_wide, "C") != wide_payload:
+        raise AssertionError("cross-drive COPY failed across an A: FAT-sector boundary")
+    if read_file(image_a, fat_a, round_trip, "A") != big_payload:
+        raise AssertionError("C: to A: COPY did not handle different cluster sizes")
+    if read_file(image_a, fat_a, wide_round_trip, "A") != wide_c_payload:
+        raise AssertionError("cross-drive COPY failed across a C: FAT-sector boundary")
+    if read_file(image_c, fat_c, source_wide_c, "C") != wide_c_payload:
+        raise AssertionError("cross-drive COPY modified its C: source file")
+    if read_file(image_a, fat_a, source_big, "A") != big_payload:
+        raise AssertionError("cross-drive COPY modified its source file")
 
 
 def test_commander(kernel: bytes, hello: Path, vc: Path, temp: Path) -> None:
@@ -720,6 +787,38 @@ def test_commander(kernel: bytes, hello: Path, vc: Path, temp: Path) -> None:
     copied_hello = find_entry(copied_entries, b"HELLO   COM")
     if read_file(image, fat, copied_hello, "A") != hello.read_bytes():
         raise AssertionError("Commander F5 did not copy the complete selected file")
+
+
+def test_commander_cross_drive_copy(
+    kernel: bytes, hello: Path, vc: Path, temp: Path
+) -> None:
+    floppy_path = temp / "commander-cross-a.img"
+    hard_disk_path = temp / "commander-cross-c.img"
+    build_image(floppy_path, "A", [hello, vc])
+    build_image(hard_disk_path, "C", [vc])
+
+    screen, stats = run_shell(
+        floppy_path,
+        kernel,
+        ["VC"],
+        hard_disk_path=hard_disk_path,
+        extra_key_words=[0x3F00, 0x1C00, 0x4400],  # F5, dismiss result, exit
+    )
+    if "MYSCREEN COMMANDER" not in screen:
+        raise AssertionError(f"Commander did not run its cross-drive copy: {screen}")
+    if stats["edd_writes"] == 0 or stats["chs_reads"] == 0:
+        raise AssertionError(f"Commander F5 did not copy from A: to C:: {stats}")
+
+    image_a = floppy_path.read_bytes()
+    image_c = hard_disk_path.read_bytes()
+    fat_a = assert_fats_synced(image_a, "A")
+    fat_c = assert_fats_synced(image_c, "C")
+    source = find_entry(root_entries(image_a, "A"), b"HELLO   COM")
+    destination = find_entry(root_entries(image_c, "C"), b"HELLO   COM")
+    if read_file(image_a, fat_a, source, "A") != hello.read_bytes():
+        raise AssertionError("Commander F5 changed the source on A:")
+    if read_file(image_c, fat_c, destination, "C") != hello.read_bytes():
+        raise AssertionError("Commander F5 did not copy the selected file to C:")
 
 
 def test_install_and_c_boot(
@@ -816,10 +915,12 @@ def main() -> None:
 
         test_floppy_filesystem(kernel, hello, big_program, temp)
         test_hard_disk_filesystem(kernel, hello, big_program, test_floppy, temp)
+        test_cross_drive_copy(kernel, hello, big_program, temp)
         test_commander(kernel, hello, vc, temp)
+        test_commander_cross_drive_copy(kernel, hello, vc, temp)
         test_install_and_c_boot(kernel, hello, big_program, temp)
 
-    print("FAT12 A:/C: paths, file/directory operations, Commander UI, EDD, install, and boot tests passed.")
+    print("FAT12 A:/C: paths, cross-drive COPY, Commander, EDD, install, and boot tests passed.")
 
 
 if __name__ == "__main__":

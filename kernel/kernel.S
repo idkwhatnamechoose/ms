@@ -1156,7 +1156,7 @@ kw_red:    .asciz "RED"
 help_title:
     .asciz "Available commands:\r\n"
 help_line1:
-    .asciz "  A:/C: drive; CD [path] changes the current directory.\r\n"
+    .asciz "  A:/C: drive; CD [path] changes the current directory/drive.\r\n"
 help_line2:
     .asciz "  MD path / RD path Create or remove an empty directory.\r\n"
 help_line3:
@@ -1166,7 +1166,7 @@ help_line4:
 help_line5:
     .asciz "  DEL path          Delete a file.\r\n"
 help_line6:
-    .asciz "  COPY src dst      Copy a file; dst may name a directory.\r\n"
+    .asciz "  COPY src dst      Copy across A:/C:; dst may be a directory.\r\n"
 help_line7:
     .asciz "  REN old new       Rename within the same directory.\r\n"
 help_line8:
@@ -1250,7 +1250,7 @@ directory_current_message:
 rename_same_directory_message:
     .asciz "REN can only rename within the same directory.\r\n"
 cross_drive_unsupported_message:
-    .asciz "Cross-drive COPY/REN is not supported; no changes made.\r\n"
+    .asciz "Cross-drive REN is not supported; no changes made.\r\n"
 setup_usage_message:
     .asciz "SETUP.COM is not on this disk. Boot the MYSCREEN installer floppy.\r\n"
 vc_missing_message:
@@ -1421,6 +1421,23 @@ copy_src_lba: .word 0
 copy_dest_lba: .word 0
 copy_sector_index: .word 0
 copy_src_drive: .byte 0
+copy_dest_drive: .byte 0
+copy_src_bios_drive: .byte 0
+copy_dest_bios_drive: .byte 0
+copy_src_sectors_per_cluster: .word 0
+copy_src_data_lba: .word 0
+copy_src_fat_lba: .word 0
+copy_src_max_cluster: .word 0
+copy_src_cluster_count: .word 0
+copy_src_chain_steps: .word 0
+copy_src_sector_index: .word 0
+copy_dest_sector_index: .word 0
+copy_sector_remaining: .word 0
+copy_src_fat_offset: .word 0
+copy_src_next_cluster: .word 0
+copy_dest_cluster: .word 0
+copy_src_fat_byte0: .byte 0
+copy_src_fat_byte1: .byte 0
 rename_dest_input_ptr: .word 0
 rename_source_parent: .word 0
 rename_source_drive: .byte 0

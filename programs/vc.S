@@ -249,15 +249,6 @@ vc_copy:
     test byte ptr [di + 11], 0x10
     jnz vc_copy_directory_notice
     mov word ptr [entry_ptr], di
-    call active_path
-    mov al, byte ptr [si]
-    mov byte ptr [source_drive], al
-    mov al, byte ptr [active_panel]
-    xor al, 1
-    call panel_path
-    mov al, byte ptr [source_drive]
-    cmp byte ptr [si], al
-    jne vc_copy_cross_drive_notice
     mov di, OFFSET FLAT:command_buffer
     mov si, OFFSET FLAT:cmd_copy
     call append_z
@@ -278,11 +269,6 @@ vc_copy_directory_notice:
     mov si, OFFSET FLAT:copy_directory_notice
     call show_notice
     jmp vc_main_loop
-vc_copy_cross_drive_notice:
-    mov si, OFFSET FLAT:cross_drive_notice
-    call show_notice
-    jmp vc_main_loop
-
 vc_rename:
     call get_selected_entry
     jc vc_main_loop
@@ -1252,13 +1238,11 @@ help_text:
     .asciz "Tab or Left/Right: change active panel\r\n"
     .asciz "Enter: open directory; Backspace: parent directory\r\n"
     .asciz "F2: switch active panel between A: and C:\r\n"
-    .asciz "F3: view file; F5: copy file to other panel (same drive)\r\n"
+    .asciz "F3: view file; F5: copy to other panel or drive\r\n"
     .asciz "F6: rename; F7: create directory; F8: delete/ remove empty dir\r\n"
     .asciz "F10 or Esc: return to the MYSCREEN command shell\r\n\r\n"
 copy_directory_notice:
     .asciz "Copying directories is not supported.\r\n"
-cross_drive_notice:
-    .asciz "F5 copies on one drive only; select a same-drive destination.\r\n"
 api_error_text:
     .asciz "The MYSCREEN command request could not be processed.\r\n"
 
@@ -1288,7 +1272,6 @@ ui_row: .byte 0
 ui_col: .byte 0
 border_row: .byte 0
 command_row: .byte 22
-source_drive: .byte 0
 name_length: .byte 0
 name_cancelled: .byte 0
 new_name: .space 13, 0
